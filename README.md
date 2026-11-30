@@ -57,6 +57,7 @@ parameter is an offset from, proper default priors, and a jitter — see
 | [docs/general-features-plan.md](docs/general-features-plan.md) | The general-features plan, landed: noise models, joint-target members, `gram` / `apply_inverse` and marginalised linear parameters, `predict` -- design, measurements and what is parked |
 | [docs/wasp103-reply.md](docs/wasp103-reply.md) | Our reply to the WASP-103b CHEOPS brief that prompted it: what was declined (multi-input kernels) and why, and what shipped |
 | [docs/masked-gp-plan.md](docs/masked-gp-plan.md) | Held-out ("masked") GP conditioning, landed: the construction, the kernel path (forward and time-reversed scans, exit-state seeds), accuracy and cost |
+| [docs/multi-output-plan.md](docs/multi-output-plan.md) | Multi-output (coregionalised) GPs, in progress: the merged-stream construction, the measured cost of shared latents and channel terms, the phases |
 
 **The one-line summary of the comparison:** celerite2 is faster for a
 single likelihood and seven orders more accurate in absolute terms;

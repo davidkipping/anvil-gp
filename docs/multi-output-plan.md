@@ -1,0 +1,212 @@
+# Plan: multi-output (coregionalised) GPs
+
+**Agreed 2026-11-30: phases 0-3, then pause and decide 4-6 on the
+measurements.** Prompted by a feature proposal
+for the linear model of coregionalisation (LMC) in state-space form.
+Scoped as a general library feature: several channels (bands, wavelength
+bins, instruments, RV + activity indicators) driven by shared processes,
+each channel with its own scaling.
+
+## The model
+
+    f_c(t) = sum_q a_{c,q} g_q(t) + h_c(t)
+    y_{c,i} = f_c(t_i) + mean_c + eps_{c,i}
+
+    K_cc'(t,t') = sum_q a_{c,q} a_{c',q} k_q(t,t') + delta_cc' k_{h_c}(t,t')
+
+`g_q` are latent processes shared by every channel, `a_{c,q}` the
+loadings, `h_c` optional processes belonging to one channel.
+
+## The construction
+
+All channels are merged into one time-ordered stream; each datum carries
+a channel index.  The state is the stack of every latent and every
+channel process (block-diagonal `Phi`, `Q`, which `TermSum` already
+builds).  The only new thing is the observation vector, which depends on
+the datum's channel:
+
+    h_i = [ a_{c,1} h_1, ..., a_{c,Q} h_Q, 0, ..., h_{h_c}, ..., 0 ],  c = channel(i)
+
+So `h` becomes a table of one row per channel, `(n_chains, C, m)`, and a
+fixed `(N,)` channel index.  Simultaneous samples are tied timestamps,
+which are already legal everywhere (`dt = 0` gives `Phi = I`, `Q = 0`
+exactly).  Cost is O(N m^3) with m the stacked state size.
+
+Checked before any library code was touched (2026-11-29):
+
+- **Exactness.**  A float64 host filter on the merged stream with a
+  per-channel `h` matched the dense LMC likelihood to 1e-7 or better in
+  seven cases: tied and untied sampling, 1-5 channels, 1-3 latents, with
+  and without channel terms, m up to 16.
+- **Cost**, by proxy (existing kernels, fixed `h`, tied timestamps, 1024
+  chains, quiet GPU; Matern-3/2, SHO within a few percent):
+
+  | 2 channels x 2000 points | m | value | value + gradient | vs 2 independent fits |
+  |---|---|---|---|---|
+  | one channel alone, N = 2000 | 2 | 1.25 ms | 2.48 ms | -- |
+  | shared latent only | 2 | 1.75 ms | 3.88 ms | 0.70x / 0.78x |
+  | latent + one 2-state process | 4 | 20.3 ms | 41.6 ms | 8.1x / 8.4x |
+  | latent + a term per channel | 6 | 129 ms | 244 ms | 51x / 49x |
+
+  At 20,000 points per channel: about 1x at m = 2, 10-13x at m = 4,
+  75-97x at m = 6.  Five channels give the same ratios.
+
+The consequence shapes the plan: **shared latents with per-channel
+loadings cost nothing; channel-specific processes cost 8x to 100x**,
+because they add states and the kernel's cost climbs faster than m^3
+past m = 4.  The "Kronecker fast path" of the proposal (identical times,
+one latent, no channel terms) is not a separate path: it is the general
+route at the latent's own state size.
+
+## API
+
+    term = ag.MultiOutput(latent=[ag.SHOTerm()], n_channels=3)
+    term = ag.MultiOutput(latent=[ag.Matern32Term()],
+                          channel_terms=[ag.Matern32Term(), None])
+    gt = make_target(term, t, y, yerr, channel=ch, ...)
+
+- `MultiOutput` is a `Term`.  Its `n_state` is the stacked size, its
+  `param_names` are the members' parameters and then the loadings, and it
+  adds one method, `obs_table(p) -> (n_chains, C, m)`.  A `None` in
+  `channel_terms` gives that channel no process of its own.
+- `channel` is an `(N,)` integer array.  `t` stays sorted ascending over
+  the merged stream; ties in any channel order.
+- **Per-channel jitter, offsets and means need nothing new.**  `channel`
+  doubles as `instrument` unless one is given, so `n_jitter = C`,
+  `n_offset = C`, a `noise` model and a `linear_basis` all work per
+  channel as they do per instrument today.
+- `predict(v, t_pred, channel=c)` predicts channel `c` at any times,
+  conditioned on every channel's data (cross-channel prediction is the
+  same call).  `component=q` returns one latent alone.
+
+### Parameterisation (agreed: loadings are channel ratios)
+
+The latent amplitude and the loadings are degenerate, and so is the sign
+of each latent.  Gauge: each latent keeps its own sampled amplitude
+(`sigma`, as in the single-output term), its loading on channel 0 is
+fixed at 1, and the other loadings are signed ratios to channel 0,
+sampled linearly (`KernelParam` already has the `linear` link).  The
+loadings then read directly as channel ratios, which is what a chromatic
+comparison wants, and one channel reduces exactly to the single-output
+term with no reparameterisation.  The sign of each latent is fixed by the
+channel-0 loading being +1.  The limit of this gauge: a latent absent from
+channel 0 has unbounded ratios elsewhere.  `MultiOutput(ref_channel=...)`
+chooses which channel carries the fixed loading (default 0), and the
+docstring says to pick one where every latent is present.  Same-type latents are ordered by
+timescale through the existing `order_groups`.  Default bounds for the
+loadings come from each channel's own rms, as `default_hypers` does for
+`sigma` today.
+
+### Refused at first, with a message that says why
+
+- a `TermConvolution` inside or around a `MultiOutput` (channels may
+  have different exposures, and `P_inf` is no longer the identity);
+- `held_out` together with `MultiOutput` (agreed to stay refused until
+  someone asks);
+- on the kernel, a stacked m > 6: the MLX path takes it, with a notice.
+
+## Phases
+
+Each phase ends with the whole suite green, committed and pushed.  The
+single-output paths are a gate throughout: values bit-identical, timings
+within noise on a quiet GPU.
+
+### 0. Term, oracle, float64 value
+
+- `MultiOutput`, `channel=`, the parameter gauge, default hypers and
+  priors, the refusals.
+- `oracle.dense_lmc_covariance` / `dense_lmc_loglike` / `dense_lmc_predict`.
+- `hi` (the float64 reference) through the host filter with a per-datum
+  `h`.
+- Tests: the dense oracle on random problems (unequal sampling per
+  channel, ties, Q = 1..3, C = 2..5); one channel recovers the
+  single-output likelihood bit for bit; zero loadings recover the sum of
+  independent per-channel likelihoods.
+- A third, independent check for Q = 1 with no channel terms: dividing
+  each channel's residual and noise by its loading turns the problem into
+  a single-output GP plus `-sum_c n_c log|a_c|`, which the existing code
+  already computes.
+
+### 1. MLX path, complete
+
+- `leaf_elements` and the blocked leaves take `h` per datum (a gather of
+  the table by the channel index); value and autodiff gradient in
+  float32.
+- `gram`, the linear marginalisation, `apply_inverse`,
+  `linear_posterior`, `predict` with `channel=` and `component=`.
+- Tests: gradients against finite differences of `hi`; predictions
+  against the dense oracle, own-channel and cross-channel; a dead-gradient
+  check on every loading (review class from 2026-09).
+
+After this phase the feature is whole and correct, at MLX-path speed.
+
+### 2. Fused kernel: value and gradient
+
+- The scan kernel and its backward read `h` from the table by channel
+  inside the loop instead of once per thread.
+- **Single-output code generation must not change.**  The per-channel
+  read is a compile-time variant, selected only when C > 1 (deleting dead
+  code slowed this kernel once; adding live code can too).
+- The backward accumulates the `h` cotangent per channel, which is C x m
+  extra floats per thread.  Measure it; if it spills registers, write the
+  cotangent per block to a buffer instead.
+- Gate: two channels x 2000 points, one shared latent, 1024 chains,
+  within 1.3x of the proxy above (1.75 ms value, 3.88 ms value +
+  gradient); single-output bit-identical and untimed changes under 2%.
+
+### 3. Fused kernel: the rest of the family
+
+- Forward checkpoints and the replay kernels, the square-root boundary,
+  the multi-column filter (`scan_gram`, marginalised bases).
+- Until each lands, that combination with `MultiOutput` takes the MLX
+  path with a notice, never a silent wrong answer.
+
+### 4. Float32 map, and held-out points
+
+- `kappa` generalises per channel (`|h_c|^2 / r`); the refusal uses the
+  largest.
+- **A new hazard to measure, not assume:** tied samples.  After one
+  channel's datum, a second at the same instant sees a state already
+  pinned by the first, which is the same cancellation that limits float32
+  at high kappa, now present at every epoch.  Map the float32 error
+  against the float64 reference over loadings, noise ratios and C, as
+  `docs/float32.md` does for kappa, and set the refusal from the map.
+- (`held_out` with `MultiOutput`: dropped, 2026-11-30.)
+
+### 5. Channel-specific terms: measure, then decide
+
+Channel terms work from phase 0; this phase is about their speed.
+
+- Measure the real feature at m = 4 and m = 6 against the proxy.
+- Prototype block-diagonal propagation in the kernel (it loads a dense
+  `Phi` today; the MLX path already uses the blocks).  Go on only if the
+  prototype recovers a worthwhile part of the 8x and 50x.
+- No work on m > 6 in the kernel under this plan.
+
+### 6. Documentation and reply
+
+- `docs/kernels.md` (the model, the gauge), `docs/benchmarks.md` (the
+  measured table), `docs/float32.md` (the tied-sample map), a tutorial
+  section on two-band photometry, the README feature list.
+- A reply to the proposer for sign-off: what shipped, the cost of channel
+  terms, why the Kronecker case needs no special path, and that the
+  benchmark they named (m = 6) is the slow corner.
+
+## Rough size
+
+Phases 0-1 about three days, 2-3 about four to five, 4 about two, 5 one
+to two for the measurement and prototype, 6 one.  The kernel phases are
+the uncertain ones.
+
+## Out of scope
+
+As the proposal says: derivative couplings (RV-style dF/dt), channel
+time lags and warps, non-stationary couplings.  Also here: per-channel
+exposure-time convolution, and a kernel for m > 6.
+
+## Decisions (2026-11-30)
+
+1. **Scope:** phases 0-3, then pause; 4-6 decided on the measurements.
+2. **Gauge:** each latent's amplitude sampled, channel-0 loading fixed at
+   1, the others signed ratios.
+3. **Held-out points with multi-output:** left refused until someone asks.
