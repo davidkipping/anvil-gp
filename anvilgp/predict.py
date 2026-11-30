@@ -53,9 +53,17 @@ __all__ = ["predict", "apply_inverse", "linear_posterior"]
 _CHUNK_BYTES = 512 * 2 ** 20
 
 
-def predict(gp, v, t_pred, return_var: bool = True):
+def predict(gp, v, t_pred, return_var: bool = True, channel=None,
+            component=None):
     """``(mean, var)``, each float64 ``(n_chains, M)``: the GP component's
     posterior at ``t_pred`` given the data, for each row of ``v``.
+
+    A :class:`~anvilgp.terms.MultiOutput` term needs ``channel``, the
+    channel to predict (one label, or one per point), conditioned on every
+    channel's data: cross-channel prediction is the same call.
+    ``component`` narrows it to one part of that channel: an integer ``q``
+    for latent ``q``'s contribution ``a_cq g_q``, or ``"channel"`` for the
+    channel's own process; ``None`` (default) is the whole ``f_c``.
 
     ``t_pred`` is in the data's own coordinate (``t``), in any order; the
     outputs follow it.  A prediction point may coincide with a data point.
@@ -70,6 +78,7 @@ def predict(gp, v, t_pred, return_var: bool = True):
     if not np.all(np.isfinite(t_pred)):
         raise ValueError("t_pred must be finite")
     n_chains, n_pred = v.shape[0], t_pred.size
+    sel = _readout_select(gp, channel, component, n_pred)
     if n_pred == 0:
         empty = np.empty((n_chains, 0))
         return empty, (empty.copy() if return_var else None)
@@ -91,10 +100,15 @@ def predict(gp, v, t_pred, return_var: bool = True):
     m_idx = np.where(hit, order[np.minimum(at, n_pred - 1)],
                      n_pred + np.cumsum(~hit) - 1)
     grid = _grid(gp, np.concatenate([t_pred, extra[~hit]]))
+    if sel is not None:
+        # the readout's (channel, component) per prediction slot, in the
+        # grid's prediction order (= t_pred's, then the extras)
+        sel = (sel[0], sel[1])
     mean = np.empty((n_chains, n_pred))
     var = np.empty((n_chains, n_pred)) if return_var else None
     for c, vc in _chunks(gp, v, grid, k, return_var):
-        out = _smooth(gp, vc, grid, return_var=return_var, gram=k > 1)
+        out = _smooth(gp, vc, grid, return_var=return_var, gram=k > 1,
+                      readout=sel)
         mu = out["mean"][:, 0, :n_pred]
         va = out["var"][:, :n_pred] if return_var else None
         if k > 1:
@@ -233,11 +247,56 @@ def _beta_posterior(gp, gram):
     return mean, cov
 
 
+def _readout_select(gp, channel, component, n_pred):
+    """``(channel per point, component)`` for a multi-output prediction, or
+    None for a single-output one (where both arguments must be None)."""
+    if not gp._multi:
+        if channel is not None or component is not None:
+            raise ValueError("channel and component are for a MultiOutput "
+                             "term; this one is a "
+                             f"{type(gp.term).__name__}")
+        return None
+    term = gp.term
+    if channel is None:
+        raise ValueError("predicting a MultiOutput term needs `channel`: "
+                         "which channel to predict (one label, or one per "
+                         "point)")
+    ch = np.broadcast_to(np.asarray(channel), (n_pred,))
+    if ch.dtype.kind not in "iu" and not (
+            ch.dtype.kind in "fb" and np.all(ch == np.round(ch))):
+        raise ValueError(f"channel must be integer labels, got {ch.dtype}")
+    ch = ch.astype(np.int64)
+    if n_pred and (ch.min() < 0 or ch.max() >= term.n_channels):
+        raise ValueError(f"channel labels must be 0..{term.n_channels - 1}")
+    if component is not None and component != "channel" and not (
+            isinstance(component, (int, np.integer))
+            and not isinstance(component, bool)
+            and 0 <= component < len(term.latent)):
+        raise ValueError(
+            f"component must be None, a latent index 0..{len(term.latent) - 1}"
+            f" or 'channel'; got {component!r}")
+    return ch, component
+
+
+def _readout_mask(term, component):
+    """``(C, m)`` 0/1: which state entries of each channel's row a
+    component reads."""
+    nc, m = term.n_channels, term.n_state
+    mask = np.zeros((nc, m))
+    sizes = [t.n_state for t in term.members]
+    offs = np.concatenate([[0], np.cumsum(sizes)])
+    nq = len(term.latent)
+    for j in range(len(term.members)):
+        if j < nq:
+            if component is None or component == j:
+                mask[:, offs[j]:offs[j + 1]] = 1.0
+        elif component is None or component == "channel":
+            c = term._member_channel[j - nq]
+            mask[c, offs[j]:offs[j + 1]] = 1.0
+    return mask
+
+
 def _check(gp, v):
-    if getattr(gp, "_multi", False):
-        raise NotImplementedError(
-            "predict, apply_inverse and linear_posterior for a MultiOutput "
-            "term arrive in phase 1 of docs/multi-output-plan.md")
     v = np.asarray(v, dtype=np.float64)
     if v.ndim != 2 or v.shape[1] != gp.param_map.n_dim:
         raise ValueError(f"v must be (n_chains, {gp.param_map.n_dim}), "
@@ -328,7 +387,8 @@ def _columns(gp, v64):
     return mx.concatenate(cols, axis=1), r_var
 
 
-def _smooth(gp, v, grid, return_var, cols=None, alpha=False, gram=False):
+def _smooth(gp, v, grid, return_var, cols=None, alpha=False, gram=False,
+            readout=None):
     """The filter and smoother over ``grid`` for one chunk of chains.
 
     Returns ``{"mean": (n, k, M)}`` -- each column's smoothed GP component
@@ -340,6 +400,11 @@ def _smooth(gp, v, grid, return_var, cols=None, alpha=False, gram=False):
     With no prediction points and no ``alpha`` the backward pass is
     skipped.  With points held out the filter runs over S, and ``"held"``
     is M's own columns ``(n, k, M)`` and white noise ``(n, M)``.
+
+    A multi-output term's ``h`` is a table ``(n, C, m)``: each observation
+    reads its channel's row, and each prediction point the row of
+    ``readout`` = ``(channel per point, component)``, masked to the
+    component (`_readout_mask`).
     """
     is_obs, data_pos, pred_slot, lag_u, lag_idx = grid
     pm = gp.param_map
@@ -369,6 +434,14 @@ def _smooth(gp, v, grid, return_var, cols=None, alpha=False, gram=False):
     cols = own if cols is None else np.asarray(cols, dtype=np.float64)
     m, k = h.shape[-1], cols.shape[1]
     T = is_obs.size
+    table = h.ndim == 3
+    if table:
+        # per observation, its channel's row; per prediction, the readout
+        h_obs = h[:, gp._chan_np]                                # (n, N, m)
+        ch_p, comp = readout if readout is not None else (
+            np.zeros(pred_slot.size, dtype=np.int64), None)
+        h_pred = h[:, ch_p] * _readout_mask(gp.term, comp)[ch_p][None]
+        obs_rank = np.cumsum(is_obs) - 1
     phi_ut = np.ascontiguousarray(np.swapaxes(phi_u, -1, -2))
     cols_t = np.ascontiguousarray(np.swapaxes(cols, 1, 2))     # (n, N, k)
 
@@ -376,8 +449,8 @@ def _smooth(gp, v, grid, return_var, cols=None, alpha=False, gram=False):
     # product below is a batched `@`: `np.einsum` on arrays this small is
     # dominated by its own overhead, and this loop is overhead-bound.
     # ---- forward: Kalman filter over the merged grid ----------------------
-    hc = h[:, :, None]                                  # (n, m, 1)
-    hr = h[:, None, :]                                  # (n, 1, m)
+    hc = None if table else h[:, :, None]               # (n, m, 1)
+    hr = None if table else h[:, None, :]               # (n, 1, m)
     eye = np.eye(m)[None]
     # Predicted states are read back only at the prediction points, so
     # only those are kept: 1.04 -> 0.37 MB a chain at N = 1e4, M = 1e3,
@@ -407,6 +480,9 @@ def _smooth(gp, v, grid, return_var, cols=None, alpha=False, gram=False):
         if is_obs[i]:
             j = data_pos[obs_i]
             obs_i += 1
+            if table:
+                hr = h_obs[:, j, None, :]
+                hc = np.swapaxes(hr, 1, 2)
             ch = cp @ hc                                # (n, m, 1)
             sv = hr @ ch + r_var[:, j, None, None]      # (n, 1, 1)
             gain = ch / sv
@@ -436,12 +512,16 @@ def _smooth(gp, v, grid, return_var, cols=None, alpha=False, gram=False):
     Lam = np.zeros((n, m, m))
     f_mean = np.empty((n, k, pred_slot.size))
     f_var = np.empty((n, pred_slot.size)) if return_var else None
-    hh = hc @ hr
+    hh = None if table else hc @ hr
     alpha_out = np.empty((n, cols.shape[2], k)) if alpha else None
     obs_i = cols.shape[2]
     for i in range(T - 1, -1, -1):
         if is_obs[i]:
             gain, sv = gain_s[i], sv_s[i]
+            if table:
+                hr = h_obs[:, data_pos[obs_rank[i]], None, :]
+                hc = np.swapaxes(hr, 1, 2)
+                hh = hc @ hr
             if alpha:
                 # -d log L / d y_t: the innovation over S, less the gain
                 # against lambda, which here is still the adjoint of the
@@ -456,9 +536,13 @@ def _smooth(gp, v, grid, return_var, cols=None, alpha=False, gram=False):
         p = want[i]
         if p >= 0:
             mp, cp = mp_s[p], cp_s[p]
-            f_mean[:, :, p] = (hr @ (mp + cp @ lam))[:, 0, :]
+            rr, rc = hr, hc
+            if table:
+                rr = h_pred[:, p, None, :]
+                rc = np.swapaxes(rr, 1, 2)
+            f_mean[:, :, p] = (rr @ (mp + cp @ lam))[:, 0, :]
             if return_var:
-                f_var[:, p] = (hr @ (cp - cp @ Lam @ cp) @ hc)[:, 0, 0]
+                f_var[:, p] = (rr @ (cp - cp @ Lam @ cp) @ rc)[:, 0, 0]
         if i > 0:
             li = lag_idx[i - 1]
             lam = phi_ut[:, li] @ lam

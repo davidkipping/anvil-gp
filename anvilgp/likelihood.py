@@ -1543,10 +1543,6 @@ class GPLogLike:
             raise NotImplementedError(
                 "held_out with a MultiOutput term is not supported "
                 "(docs/multi-output-plan.md)")
-        if self.linear_basis is not None:
-            raise NotImplementedError(
-                "linear_basis with a MultiOutput term arrives in phase 1 of "
-                "docs/multi-output-plan.md")
         self._chan_np = lab.astype(np.int32)
         self._chan32 = mx.array(self._chan_np)
 
@@ -2928,10 +2924,15 @@ class GPLogLike:
         from .predict import apply_inverse
         return apply_inverse(self, v, Y)
 
-    def predict(self, v, t_pred, return_var: bool = True):
+    def predict(self, v, t_pred, return_var: bool = True, channel=None,
+                component=None):
         """The GP component's posterior at new inputs: ``(mean, var)``, each
         float64 NumPy ``(n_chains, len(t_pred))``, for model-space rows
         ``v``; ``var`` is None with ``return_var=False``.
+
+        A multi-output term needs ``channel`` (one label or one per point)
+        and takes ``component`` (a latent index, ``"channel"``, or None for
+        the whole channel); see `anvilgp.predict.predict`.
 
         ``t_pred`` is in the data's coordinate ``t``, in any order.  The
         mean model and the noise are not included -- evaluate ``mean_fn``
@@ -2948,7 +2949,8 @@ class GPLogLike:
         """
         from .predict import predict
         v = np.asarray(v, dtype=np.float64)
-        return predict(self, v, t_pred, return_var=return_var)
+        return predict(self, v, t_pred, return_var=return_var,
+                       channel=channel, component=component)
 
     def linear_posterior(self, v):
         """The linear mean parameters' conditional posterior given ``v``:

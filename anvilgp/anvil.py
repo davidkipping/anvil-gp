@@ -182,11 +182,14 @@ class GPTarget:
         """``K^-1 Y`` at model-space draws: see `GPLogLike.apply_inverse`."""
         return self.loglike.apply_inverse(v_model, Y)
 
-    def predict(self, v_model: np.ndarray, t_pred, return_var: bool = True):
+    def predict(self, v_model: np.ndarray, t_pred, return_var: bool = True,
+                channel=None, component=None):
         """The GP component's posterior mean and variance at ``t_pred`` for
-        model-space draws (``var`` None with ``return_var=False``): see
+        model-space draws (``var`` None with ``return_var=False``); a
+        multi-output term takes ``channel`` and ``component``: see
         `GPLogLike.predict`."""
-        return self.loglike.predict(v_model, t_pred, return_var=return_var)
+        return self.loglike.predict(v_model, t_pred, return_var=return_var,
+                                    channel=channel, component=component)
 
     def _n_noise(self) -> int:
         return 0 if self.noise is None else len(self.noise.specs)

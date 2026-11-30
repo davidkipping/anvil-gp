@@ -250,10 +250,8 @@ def test_refusals():
                        channel_terms=[None, None])
 
 
-def test_not_yet_on_the_kernel_or_the_smoother():
-    """Phase 0: the MLX path and the float64 value only.  The kernel says
-    why it declines; the smoother-backed calls refuse rather than answer
-    for the wrong covariance."""
+def test_not_yet_on_the_kernel():
+    """The kernel declines a multi-output term and says why (phase 2)."""
     t, ch, y, e = _two_channel()
     mo = ag.MultiOutput([ag.SHOTerm()], n_channels=2)
     pm = ParamMap.log([1.0, 1.0, 1.0, 0.5])
@@ -263,11 +261,130 @@ def test_not_yet_on_the_kernel_or_the_smoother():
         gp = GPLogLike(None, t, None, y, e, mo, pm, GPPolicy(), channel=ch)
     ok, why = gp.metal_eligible()
     assert not ok and "MultiOutput" in why
-    v = np.zeros((1, 4))
-    with pytest.raises(NotImplementedError):
-        gp.predict(v, [0.5])
-    with pytest.raises(NotImplementedError):
-        gp.apply_inverse(v, np.ones(t.size))
-    with pytest.raises(NotImplementedError, match="linear_basis"):
-        GPLogLike(None, t, None, y, e, mo, pm, MLX, channel=ch,
-                  linear_basis=lambda vm, x, m0: mx.ones((1, x.shape[-1], 1)))
+
+
+# ---------------------------------------------------------------- phase 1
+from anvilgp.oracle import dense_lmc_covariance, dense_lmc_gp, dense_lmc_predict
+
+
+def _gp_mo(C=3, Q=2, ct=True, tied=False, seed=11, n=50, **kw):
+    term, pm, t, ch, y, yerr = _problem(C, Q, ct, tied, n=n, seed=seed)
+    gp = GPLogLike(None, t, None, y, yerr, term, pm, MLX, channel=ch, **kw)
+    return gp, term, pm, t, ch, y, yerr
+
+
+@pytest.mark.parametrize("tied", [False, True])
+def test_predict_own_and_cross_channel_is_the_dense_conditional(tied):
+    gp, term, pm, t, ch, y, yerr = _gp_mo(tied=tied)
+    v = np.array(_v(pm, 2), dtype=np.float64)
+    rng = np.random.default_rng(12)
+    tp = np.concatenate([rng.uniform(-0.5, 5.5, 25), t[:3]])  # incl. data times
+    cp = rng.integers(0, term.n_channels, tp.size)
+    mean, var = gp.predict(v, tp, channel=cp)
+    for i, p in enumerate(_natural(pm, v)):
+        mu, va = dense_lmc_predict(term, p, t, ch, y, yerr ** 2, tp, cp)
+        np.testing.assert_allclose(mean[i], mu, rtol=0, atol=1e-9)
+        np.testing.assert_allclose(var[i], va, rtol=0, atol=1e-9)
+    # one label for every point
+    m1, _ = gp.predict(v, tp, channel=1)
+    mu1, _ = dense_lmc_predict(term, _natural(pm, v)[0], t, ch, y, yerr ** 2,
+                               tp, 1)
+    np.testing.assert_allclose(m1[0], mu1, rtol=0, atol=1e-9)
+
+
+def test_predicted_components_are_the_dense_ones_and_sum_to_the_channel():
+    gp, term, pm, t, ch, y, yerr = _gp_mo(C=3, Q=2, ct=True)
+    v = np.array(_v(pm, 1), dtype=np.float64)
+    p = _natural(pm, v)[0]
+    tp = np.linspace(0, 5, 31)
+    c = 2                                       # has a channel term
+    full, _ = gp.predict(v, tp, channel=c)
+    parts = [gp.predict(v, tp, channel=c, component=q)
+             for q in range(len(term.latent))]
+    own, _ = gp.predict(v, tp, channel=c, component="channel")
+    np.testing.assert_allclose(sum(m for m, _ in parts) + own, full,
+                               rtol=0, atol=1e-10)
+    # latent 0's contribution a_c0 g_0, densely: its cross-covariance with
+    # the data is a_c0 a_{c(j)0} k_0
+    K = dense_lmc_covariance(term, p, t, ch, yerr ** 2)
+    with mx.stream(mx.cpu):
+        a = np.array(term.loadings(mx.array(p[None], dtype=mx.float64)))[0]
+    k0 = term.latent[0].value_np(p[:2], np.abs(tp[:, None] - t[None, :]))
+    ks = a[c, 0] * a[ch, 0][None, :] * k0
+    mu = ks @ np.linalg.solve(K, y)
+    va = (a[c, 0] ** 2 * term.latent[0].value_np(p[:2], np.zeros(1))[0]
+          - np.sum(ks * np.linalg.solve(K, ks.T).T, 1))
+    np.testing.assert_allclose(parts[0][0][0], mu, rtol=0, atol=1e-9)
+    np.testing.assert_allclose(parts[0][1][0], va, rtol=0, atol=1e-9)
+
+
+def test_apply_inverse_is_the_dense_solve():
+    gp, term, pm, t, ch, y, yerr = _gp_mo()
+    v = np.array(_v(pm, 2), dtype=np.float64)
+    Y = np.random.default_rng(13).normal(size=(t.size, 2))
+    got = gp.apply_inverse(v, Y)
+    for i, p in enumerate(_natural(pm, v)):
+        K = dense_lmc_covariance(term, p, t, ch, yerr ** 2)
+        np.testing.assert_allclose(got[i], np.linalg.solve(K, Y),
+                                   rtol=1e-9, atol=1e-9)
+
+
+def test_per_channel_offsets_marginalised():
+    """A shared one-hot basis (one offset per channel), integrated out:
+    float64 against the dense restricted likelihood, float32 against
+    float64, and the linear posterior against dense GLS."""
+    gp0, term, pm, t, ch, y, yerr = _gp_mo(C=3, Q=1, ct=True, seed=14)
+    lev = np.array([0.3, -1.2, 2.0])
+    y = y + lev[ch]
+    phi = (ch[:, None] == np.arange(3)[None, :]).astype(np.float64)
+    gp = GPLogLike(None, t, None, y, yerr, term, pm, MLX, channel=ch,
+                   linear_basis=lambda vm, x, m0: mx.array(phi))
+    v = _v(pm, 3)
+    hi = np.array(gp.hi(v, refuse=False)) + gp.log_norm_const
+    lo = np.array(gp(v)).astype(np.float64) + gp.log_norm_const
+    b_mean, b_cov = gp.linear_posterior(np.array(v, dtype=np.float64))
+    N, p_ = t.size, phi.shape[1]
+    for i, p in enumerate(_natural(pm, np.array(v))):
+        K = dense_lmc_covariance(term, p, t, ch, yerr ** 2)
+        Ki = np.linalg.inv(K)
+        C = phi.T @ Ki @ phi
+        b = np.linalg.solve(C, phi.T @ Ki @ y)
+        r = y - phi @ b
+        want = (-0.5 * r @ Ki @ r - 0.5 * np.linalg.slogdet(K)[1]
+                - 0.5 * np.linalg.slogdet(C)[1]
+                - 0.5 * (N - p_) * np.log(2 * np.pi))
+        assert abs(hi[i] - want) < 1e-7
+        np.testing.assert_allclose(b_mean[i], b, rtol=1e-8, atol=1e-10)
+        np.testing.assert_allclose(b_cov[i], np.linalg.inv(C), rtol=1e-8,
+                                   atol=1e-12)
+    np.testing.assert_allclose(lo, hi, rtol=0, atol=2e-2)
+
+
+def test_gram_is_the_dense_quadratic_form():
+    gp, term, pm, t, ch, y, yerr = _gp_mo()
+    v = _v(pm, 2)
+    Y = np.random.default_rng(15).normal(size=(t.size, 2))
+    with mx.stream(mx.cpu):
+        g64 = np.array(gp.gram(mx.array(np.array(v), dtype=mx.float64),
+                               mx.array(Y, dtype=mx.float64)))
+    g32 = np.array(gp.gram(v, mx.array(Y.astype(np.float32))))
+    for i, p in enumerate(_natural(pm, np.array(v))):
+        K = dense_lmc_covariance(term, p, t, ch, yerr ** 2)
+        want = Y.T @ np.linalg.solve(K, Y)
+        np.testing.assert_allclose(g64[i], want, rtol=1e-8)
+        np.testing.assert_allclose(g32[i], want, rtol=2e-3, atol=2e-2)
+
+
+def test_predict_refuses_a_bad_channel_or_component():
+    gp, term, pm, t, ch, y, yerr = _gp_mo()
+    v = np.zeros((1, pm.n_dim))
+    with pytest.raises(ValueError, match="needs `channel`"):
+        gp.predict(v, [1.0])
+    with pytest.raises(ValueError, match="channel labels"):
+        gp.predict(v, [1.0], channel=7)
+    with pytest.raises(ValueError, match="component"):
+        gp.predict(v, [1.0], channel=0, component=5)
+    one = GPLogLike(None, t, None, y, yerr, ag.SHOTerm(),
+                    ParamMap.log([1, 1, 1]), MLX)
+    with pytest.raises(ValueError, match="for a MultiOutput"):
+        one.predict(np.zeros((1, 3)), [1.0], channel=0)
