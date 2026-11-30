@@ -332,6 +332,78 @@ densely sampled data (it carries the dense float32 floor of
 and its gradient runs out of Metal buffers from N ~ 16384 at m = 6, sooner
 above.
 
+## Several channels — `MultiOutput`
+
+Several output channels driven by shared processes -- multi-band
+photometry, spectroscopic light curves, RV beside an activity indicator,
+simultaneous instruments -- are one GP over all the channels, the linear
+model of coregionalisation:
+
+    f_c(t) = sum_q a_{c,q} g_q(t) + h_c(t)
+    K_cc'(t, t') = sum_q a_{c,q} a_{c',q} k_q(|t - t'|) + delta_cc' k_{h_c}(|t - t'|)
+
+with latent processes `g_q` every channel shares, loadings `a_{c,q}`, and
+optional processes `h_c` a channel has alone. Each latent and channel
+term is any term above, or a sum.
+
+```python
+term = ag.MultiOutput([ag.SHOTerm()], n_channels=2)          # shared only
+term = ag.MultiOutput([ag.SHOTerm()],
+                      channel_terms=[ag.Matern32Term(), None])  # + own process
+gt = make_target(term, t, y, yerr, channel=ch, n_offset=2)
+```
+
+The data of every channel are **one stream**: `t` sorted over all of
+them, `channel` an integer label per datum. Simultaneous samples are tied
+times, which are legal. `channel` doubles as `instrument`, so there is
+one jitter per channel by default, and `n_offset=n_channels` gives one
+mean offset per channel (or marginalise them as a `linear_basis`).
+
+**The loadings are channel ratios.** A latent's amplitude and its
+loadings are degenerate, and so is its sign, so the reference channel's
+loading (`ref_channel`, default 0) is fixed at 1, the latent keeps its own
+amplitude, and every other loading is a signed ratio to the reference
+channel -- sampled linearly, `N(0, 3^2)` in units of the two channels' rms
+ratio. Pick a reference channel that every latent is present in: a
+latent absent from it has unbounded ratios everywhere else. Same-type
+latents are ordered by timescale, as in a sum.
+
+**Prediction** is per channel, conditioned on every channel's data:
+
+```python
+mean, var = gt.predict(vs, t_new, channel=1)                # f_1
+mean, var = gt.predict(vs, t_new, channel=1, component=0)   # a_10 g_0
+mean, var = gt.predict(vs, t_new, channel=1, component="channel")  # h_1
+```
+
+`channel` may also be one label per point. `apply_inverse`, `gram`,
+marginalised bases and `linear_posterior` work as for one channel.
+
+**Cost.** The state stacks every latent and every channel term, so its
+size `m` is their sum, and the cost is that of a single-output fit at that
+`m` on all the data together. Shared latents add nothing: two channels
+sharing a Matern-3/2 cost what one channel of twice the length does
+(1.01-1.13x on the fused kernel, with the same jitters; 1.07-1.25x at five
+channels). Each channel term adds its states, and that is expensive:
+on the fused kernel m = 4 costs 9-10x the shared-latent fit and m = 6
+55-75x ([benchmarks.md](benchmarks.md#several-channels)).
+Two channels with a term each on one SHO latent is m = 6, the kernel's
+limit; past it the MLX path runs.
+
+**How it runs.** Each datum's observation vector depends on its channel,
+`h_c = [a_c1 h_1, ..., h_{h_c}, ...]`, which no other term needs. The MLX
+path and the float64 path look each datum's row up. The fused kernel
+instead sees each channel's state in its own frame, `x' = s_c M_c x`, a
+rotation and a scale chosen so that the reference channel's `h` observes
+it: the transitions carry the frames, the kernel sees an ordinary
+single-output problem, and the result is exact (any invertible change of
+basis is, and this one costs float32 nothing).
+
+**Not supported:** a `MultiOutput` inside a sum or a `TermConvolution`
+(channels may have different exposures), and `held_out` with one.
+Derivative couplings (an RV channel that sees `dF/dt`) and channel time
+lags are not this model.
+
 ## Not supported
 
 ### Celerite-class, but not implemented
@@ -390,7 +462,9 @@ tool, at `O(N^3)`.
 ### One input, and why
 
 Every kernel here is a function of one sorted coordinate, and that is a
-rule, not a gap. The `O(N)` cost comes from the state-space form: the
+rule, not a gap. (A discrete channel label -- a band, an instrument --
+is not a second input in this sense: `MultiOutput`, above, models it in
+`O(N)`. A kernel *continuous* in wavelength is.) The `O(N)` cost comes from the state-space form: the
 covariance is a Markov process along the ordering, so each point needs
 only the state at the one before it. A kernel in two inputs -- time and
 roll angle, time and wavelength, a product of a time term with a

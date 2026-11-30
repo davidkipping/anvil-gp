@@ -441,6 +441,41 @@ for 512 at N = 1e4; 0.63 ms a draw at N = 2000, with memory flat at
 polarised the float64 likelihood: 3-5x slower, 0.40 GiB.) Measured on a
 quiet machine, 2026-10-27.
 
+### Several channels
+
+`MultiOutput` (docs/kernels.md, "Several channels") on the fused kernel,
+1024 chains, quiet machine (probe 72.7-74.7 ms), 2026-12-01: a
+Matern-3/2 latent, channels sampled simultaneously, one jitter per
+channel, value / value + gradient in ms, minimum of 3 x 20 compiled calls.
+Against a single-output fit on the same merged data with the same
+jitters -- what the channels would cost if they were one series:
+
+| points a channel x channels | single-output | multi-output | ratio |
+|---|---|---|---|
+| 2000 x 2 | 1.89 / 4.00 | 2.12 / 4.52 | 1.12 / 1.13 |
+| 2000 x 5 | 4.46 / 8.70 | 4.97 / 10.87 | 1.12 / 1.25 |
+| 20000 x 2 | 16.38 / 33.20 | 16.57 / 33.98 | 1.01 / 1.02 |
+| 20000 x 5 | 37.97 / 76.33 | 40.76 / 90.40 | 1.07 / 1.18 |
+
+The fixed part (~0.3 ms) is the channel frames in the front end; what
+grows with N at five channels is the backward kernel flushing its per-row
+adjoint accumulator at every point, the lag table's rows being keyed by
+the channel pair. Channel terms cost what their state size costs:
+
+| points a channel x channels | shared latent (m = 2) | + 1 channel term (m = 4) | + 2 (m = 6) |
+|---|---|---|---|
+| 2000 x 2 | 2.36 / 5.26 | 20.5 / 42.7 | 129 / 244 |
+| 2000 x 5 | 5.71 / 13.1 | 43.5 / 94.4 | 316 / 607 |
+| 20000 x 2 | 16.8 / 34.8 | 155 / 357 | 1234 / 2524 |
+| 20000 x 5 | 41.4 / 92.3 | 384 / 893 | (3015 / 6062)* |
+
+\* not timed on the feature; the fixed-`h` proxy measured before it was
+written, which the other m = 6 rows match to 1-4%
+(docs/multi-output-plan.md). For these, separate fits per channel cost
+the m = 2 column for all the channels together, so a channel term is
+worth its cost only where the channels' own processes matter to the
+answer.
+
 ## What is not benchmarked here
 
 **tinygp** is not installed in this environment (it needs JAX, which is

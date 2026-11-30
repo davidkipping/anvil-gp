@@ -338,6 +338,38 @@ def test_the_tutorials_feature_sections():
     assert err < 3e-5, f"tutorial says 3e-6, got {err:.1e}"
 
 
+def test_the_tutorials_several_channels():
+    """docs/tutorial.md, "Several channels": the parameter list, the
+    kernel serves it, a short run is finite, and `predict` by channel has
+    the shapes it says.  The sampled loading (-0.6015) is not pinned, as
+    the other sampled figures are not."""
+    anvil = pytest.importorskip("anvil")
+    from anvil import EnsembleKernel
+    from anvilgp.anvil import make_target
+    t, _, _ = _tutorial_data()
+    n = t.size
+    rng = np.random.default_rng(7)
+    g = sample_ssm(ag.SHOTerm(), [1.2, 5.0, 4.0], 0.02, n, rng)
+    tt, band = np.repeat(t, 2), np.tile([0, 1], n)
+    ee = np.where(band == 0, 0.15, 0.30)
+    yy = (np.where(band == 0, 1.0, -0.6) * np.repeat(g, 2)
+          + ee * rng.standard_normal(2 * n))
+    g2 = make_target(ag.MultiOutput([ag.SHOTerm()], n_channels=2), tt, yy,
+                     ee, channel=band)
+    assert g2.names == ['log_gp_latent0_sigma', 'log_gp_latent0_rho',
+                        'log_gp_latent0_Q', 'gp_loading0_channel1',
+                        'log_jitter0', 'log_jitter1']
+    assert g2.loglike._metal_ok
+    res = anvil.run(EnsembleKernel(g2.target, seed=2), g2.target,
+                    g2.u0(64, seed=1), n_warmup=50, n_samples=20, seed=3,
+                    progress=False)
+    chain = np.asarray(res.get_chain())
+    assert chain.shape[1:] == (64, 6) and np.all(np.isfinite(chain))
+    vs = g2.transform.model_np(chain[-1].astype(np.float64))[:3]
+    mean1, var1 = g2.predict(vs, np.linspace(0, 40, 50), channel=1)
+    assert mean1.shape == var1.shape == (3, 50)
+
+
 def test_the_tutorials_per_chain_basis():
     """docs/tutorial.md, "Linear parameters, marginalised", the per-chain
     form ``(n_chains, N, p)``: ``(1 + m0)(a + b t)`` is the same model as

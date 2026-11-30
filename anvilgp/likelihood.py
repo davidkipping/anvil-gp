@@ -905,6 +905,20 @@ class GPLogLike:
             _notice_metal_choice(self._metal_ok, self._metal_why)
         if self._held is not None and not self._metal_ok:
             self._warn_masked_on_mlx()
+        #: a multi-output fit with tied samples on the MLX path, whose
+        #: float32 error follows `_tie_kappa` (refused past
+        #: `_MLX_TIED_KAPPA_MAX`)
+        self._tied_mlx = bool(self._multi and not self._metal_ok
+                              and np.any(self._dt64[1:] == 0.0))
+        if self._tied_mlx:
+            warnings.warn(
+                "a MultiOutput fit with simultaneous samples on the MLX path "
+                f"({self._metal_why}): its float32 value is inaccurate there "
+                "-- measured up to 16 log-units at sigma/yerr = 100 and "
+                "thousands beyond (docs/float32.md, section 6) -- so chains "
+                f"with k(0)/r above {_MLX_TIED_KAPPA_MAX:g} are refused.  "
+                "The fused kernel has no such limit: keep the stacked state "
+                "at m <= 6.", RuntimeWarning, stacklevel=2)
         if self.policy.metal is True and not self._metal_ok:
             # Asking for the kernel and silently getting the MLX path is a
             # 40x performance surprise with no signal.  Say so once, here,
@@ -2534,19 +2548,7 @@ class GPLogLike:
         n = v.shape[0]
         if self._kappa_dt is None:
             return mx.zeros((n,), dtype=v.dtype)
-        if self.noise_fn is not None:
-            # A per-datum variance: its geometric mean over the data, the
-            # analogue of the median error bar the jitter form uses.
-            rr = (self._r_ref32 if v.dtype == mx.float32
-                  else mx.array(self._yerr64 ** 2, dtype=v.dtype))
-            var = self._noise_extra(v, rr, 0, self.n_data) + rr
-            w = mx.exp(mx.mean(mx.log(mx.maximum(var, 1e-38)), axis=-1,
-                               keepdims=True))
-        else:
-            r = mx.array(self._kappa_r, dtype=v.dtype)
-            jit = self.param_map.jitter_var_per_instrument(v)
-            w = mx.broadcast_to(r if jit is None else r + jit,
-                                (n, r.shape[0]))
+        w = self._kappa_w(v)
         row = self._kappa_row
         if tables is not None and len(tables) == 3:
             # another table than the whole series' (the held-out path's),
@@ -2603,6 +2605,34 @@ class GPLogLike:
                                 + mx.min(w, axis=-1, keepdims=True)), -1)
         return k0 / (mx.maximum(hqh, 0.0) + mx.min(w, axis=-1))
 
+    def _kappa_w(self, v: mx.array) -> mx.array:
+        """`kappa`'s white-noise variances, ``(n_chains, k)``: the median
+        ``yerr^2`` plus the jitter, per instrument, or a noise model's
+        geometric mean over the data."""
+        n = v.shape[0]
+        if self.noise_fn is not None:
+            # A per-datum variance: its geometric mean over the data, the
+            # analogue of the median error bar the jitter form uses.
+            rr = (self._r_ref32 if v.dtype == mx.float32
+                  else mx.array(self._yerr64 ** 2, dtype=v.dtype))
+            var = self._noise_extra(v, rr, 0, self.n_data) + rr
+            return mx.exp(mx.mean(mx.log(mx.maximum(var, 1e-38)), axis=-1,
+                                  keepdims=True))
+        r = mx.array(self._kappa_r, dtype=v.dtype)
+        jit = self.param_map.jitter_var_per_instrument(v)
+        return mx.broadcast_to(r if jit is None else r + jit,
+                               (n, r.shape[0]))
+
+    def _tie_kappa(self, v: mx.array) -> mx.array:
+        """``max_c k0_c / r`` per chain: `kappa` at lag 0, where a tied
+        sample's one-step variance is the white noise alone.  The MLX
+        path's float32 error on a multi-output fit with tied samples
+        follows it rather than `kappa` (docs/float32.md, section 6)."""
+        kp = self.param_map.kernel_params(v)
+        _, _, htab = self.term.matrices(kp, mx.zeros((1,), dtype=v.dtype))
+        k0 = mx.max(mx.sum(htab * htab, -1), -1)
+        return k0 / mx.min(self._kappa_w(v), axis=-1)
+
     def _refuse_ill_conditioned(self, v: mx.array, out: mx.array,
                                 tables=None) -> mx.array:
         """NaN on chains past ``policy.kappa_max``, so ``_sanitize`` gives
@@ -2620,6 +2650,11 @@ class GPLogLike:
         k = mx.stop_gradient(self.kappa(v, tables))
         # `not <=` so that a NaN kappa (inf / inf) is refused too.
         bad = mx.logical_not(k <= kmax)
+        if self._tied_mlx:
+            # tied channels on the MLX path: its error follows lag-0 kappa
+            kt = mx.stop_gradient(self._tie_kappa(v))
+            bad = mx.logical_or(bad, mx.logical_not(
+                kt <= min(kmax, _MLX_TIED_KAPPA_MAX)))
         return mx.where(bad, mx.array(float("nan"), dtype=out.dtype), out)
 
     def _refuse_outside_series(self, v: mx.array, out: mx.array) -> mx.array:
@@ -3742,6 +3777,18 @@ def _check_param_map(pm, term) -> None:
                     f"param_map.{what}[{i}] has link 'log' and reference "
                     f"{k.ref!r}: it must be positive (the parameter is "
                     f"ref * exp(v))")
+
+
+#: lag-0 kappa (`GPLogLike._tie_kappa`, ``max_c k0_c / r``) past which a
+#: multi-output fit with tied samples is refused on the MLX path.  Its
+#: dense information-form composition (docs/float32.md, section 7) loses
+#: far more at the zero-lag steps ties make than the replayed kernel does:
+#: data drawn at each setting, N = 4000 epochs, error against float64 was
+#: <= 0.09 log-units at sigma/yerr = 10 (lag-0 kappa <= 1.4e2) with two or
+#: five tied channels, up to 16 at 100 (1e4), up to 137 at 1e3 and up to
+#: 6.6e3 at 1e4, where the kernel stayed within 0.09 throughout
+#: (benchmarks/multi_output_kappa_map.py, 2026-12-01).
+_MLX_TIED_KAPPA_MAX = 1e3
 
 
 #: largest reference-point spectral ``||F delta||`` at which a convolved

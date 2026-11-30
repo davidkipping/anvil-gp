@@ -57,7 +57,8 @@ parameter is an offset from, proper default priors, and a jitter — see
 | [docs/general-features-plan.md](docs/general-features-plan.md) | The general-features plan, landed: noise models, joint-target members, `gram` / `apply_inverse` and marginalised linear parameters, `predict` -- design, measurements and what is parked |
 | [docs/wasp103-reply.md](docs/wasp103-reply.md) | Our reply to the WASP-103b CHEOPS brief that prompted it: what was declined (multi-input kernels) and why, and what shipped |
 | [docs/masked-gp-plan.md](docs/masked-gp-plan.md) | Held-out ("masked") GP conditioning, landed: the construction, the kernel path (forward and time-reversed scans, exit-state seeds), accuracy and cost |
-| [docs/multi-output-plan.md](docs/multi-output-plan.md) | Multi-output (coregionalised) GPs, in progress: the merged-stream construction, the measured cost of shared latents and channel terms, the phases |
+| [docs/multi-output-plan.md](docs/multi-output-plan.md) | Multi-output (coregionalised) GPs, landed: the merged-stream construction, the kernel by channel frames, the float32 map for tied samples, the measured cost of shared latents and channel terms |
+| [docs/multi-output-reply.md](docs/multi-output-reply.md) | Draft reply to the multi-output proposal: what shipped, what it costs (including the proposal's m = 6 benchmark), where it differs |
 
 **The one-line summary of the comparison:** celerite2 is faster for a
 single likelihood and seven orders more accurate in absolute terms;
@@ -80,8 +81,8 @@ much and why.
 
 ## Beyond the plain likelihood
 
-All general and all `O(N)`; the first two, `gram` and held-out points
-run on the fused kernel, gradient included. The tutorial has a runnable example of each
+All general and all `O(N)`; the first two, `gram`, held-out points and
+several channels run on the fused kernel, gradient included. The tutorial has a runnable example of each
 ([docs/tutorial.md](docs/tutorial.md#beyond-the-plain-likelihood)).
 
 * **Noise models.** `make_target(noise=noise.scale_and_jitter(yerr))`, or
@@ -121,6 +122,19 @@ run on the fused kernel, gradient included. The tutorial has a runnable example 
   gradient included: at N = 2818 with 14% held out, 1.2-1.6x the
   unmasked value and 1.8-2.4x value + gradient from 128 to 1024 chains
   ([docs/benchmarks.md](docs/benchmarks.md#what-the-general-features-cost)).
+
+* **Several channels.** `make_target(ag.MultiOutput([ag.SHOTerm()],
+  n_channels=2), t, y, yerr, channel=band)`: multi-band photometry,
+  spectroscopic channels, RV beside an activity indicator, as one GP --
+  latent processes every channel shares, with per-channel loadings
+  (signed ratios to a reference channel), plus optional processes of a
+  channel's own (the linear model of coregionalisation). The channels are
+  one time-sorted stream; simultaneous samples are tied times.
+  `predict(..., channel=c)` predicts any channel from all of them. Shared
+  latents cost about what one channel of the combined length does
+  (1.01-1.25x); each channel term adds its states, 9-10x at m = 4 and
+  55-75x at m = 6
+  ([docs/kernels.md](docs/kernels.md#several-channels--multioutput)).
 
 **Not supported, deliberately:** kernels of more than one input. They have
 no `O(N)` form, and this library ships only kernels it can evaluate in
@@ -170,7 +184,8 @@ Kernel set: `RealTerm`, `SHOTerm`, `ComplexTerm`, `Matern32Term`,
 celerite2/exoplanet convention), sums of terms, exposure-time integration
 (`TermConvolution`, around **any** of them -- including Matern-5/2, which
 celerite2 cannot convolve), per-instrument jitters and mean offsets,
-`noise_fn` noise models and marginalised linear parameters.
+`noise_fn` noise models and marginalised linear parameters, and several
+channels (`MultiOutput`).
 
 ## The likelihood is a reduction, not a scan
 

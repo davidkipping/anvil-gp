@@ -1519,9 +1519,12 @@ class MultiOutput(Term):
     one row per channel, where every other term returns ``(n_chains, m)``.
     That is the only difference, and the likelihood looks each datum's row
     up by its channel.  Cost is O(N m^3) in the *stacked* m: shared latents
-    are about as cheap as one channel; each channel term adds its states,
-    measured 8x at m = 4 and 50-100x at m = 6 against independent fits
-    (docs/multi-output-plan.md).
+    cost about what one channel of the combined length does (1.01-1.25x on
+    the fused kernel); each channel term adds its states, 9-10x at m = 4
+    and 55-75x at m = 6 (docs/benchmarks.md, "Several channels").  On the
+    fused kernel each channel's state is rotated into a frame the reference
+    channel's ``h`` observes (`GPLogLike._channel_frames`), so the kernel
+    runs it as a single-output problem.
 
     **Parameters and the gauge.**  The members' own parameters, latents
     first, then channel terms (natural units, each member's own names), then

@@ -1,7 +1,7 @@
 # Plan: multi-output (coregionalised) GPs
 
 **Agreed 2026-11-30: phases 0-3, then pause and decide 4-6 on the
-measurements.** Prompted by a feature proposal
+measurements.  4-6 agreed 2026-12-01; all phases done 2026-12-01.** Prompted by a feature proposal
 for the linear model of coregionalisation (LMC) in state-space form.
 Scoped as a general library feature: several channels (bands, wavelength
 bins, instruments, RV + activity indicators) driven by shared processes,
@@ -227,6 +227,22 @@ Original plan:
   `docs/float32.md` does for kappa, and set the refusal from the map.
 - (`held_out` with `MultiOutput`: dropped, 2026-11-30.)
 
+**Done 2026-12-01** (docs/float32.md, section 6, "Several channels: tied
+samples"; `benchmarks/multi_output_kappa_map.py`):
+
+- *Fused kernel: no new hazard.*  Shared latents, tied or alternating,
+  two channels or five, stay within 0.09 log-units of float64 up to
+  kappa 8e7 -- a few times the single-channel error.  Channel terms
+  follow the state size (a single-output m = 4 control was worse than a
+  tied two-channel m = 4 fit at the same kappa).  `kappa` per channel at
+  the median cadence, largest refused, stands.
+- *MLX path: ties are fatal*, invisible to `kappa`: error follows the
+  lag-0 kappa ``max_c k0_c / r`` (<= 0.09 at sigma/yerr = 10, up to 16 at
+  100, thousands beyond).  A multi-output fit with tied samples there now
+  warns at construction and refuses chains past lag-0 kappa 1e3
+  (`_MLX_TIED_KAPPA_MAX`), float32 and `hi` alike.  It reaches the MLX
+  path only past m = 6 or when forced.
+
 ### 5. Channel-specific terms: measure, then decide
 
 Channel terms work from phase 0; this phase is about their speed.
@@ -237,6 +253,33 @@ Channel terms work from phase 0; this phase is about their speed.
   prototype recovers a worthwhile part of the 8x and 50x.
 - No work on m > 6 in the kernel under this plan.
 
+**Done 2026-12-01: measured, and decided against new kernel work.**
+
+- *The real feature at m = 4 and 6* runs within 1.01-1.06x of the proxy
+  measured before any code (docs/benchmarks.md, "Several channels"):
+  20.5 / 42.7 ms and 129 / 244 ms at 2 x 2000, against 2.36 / 5.26 for a
+  shared latent.  Channel terms cost what their state size costs.
+- *Block-diagonal propagation would not pay.*  Each composition step in
+  the kernel does three dense m^3 products (``A2 GA``, ``A2 Mm``, ``tmp
+  A2^T``, with ``A2 = Phi - k (h Phi)^T``).  With ``Phi`` block-diagonal
+  each becomes a block product plus a rank-one correction: at m = 6 in
+  three 2 x 2 blocks, 72 + 72 multiply-adds against 216, so at most 1.5x
+  on those products and less on the step.  The registers do not shrink
+  -- the running element ``A, C, J`` stays dense, and holding it is what
+  makes m = 6 cost 2.7x its arithmetic (``metal.MAX_STATE``) -- and the
+  channel frames mix the blocks (a rotation in the plane of ``h_ref`` and
+  ``h_c`` spans the latent's block and the channel's), so it would also
+  need the per-datum-``h`` kernel the frames avoided.  At most 1.5x on a
+  cost of 55-75x is not worth a new kernel family.
+- *What would move m = 5-6* is the element in threadgroup memory instead
+  of registers, noted in `metal.MAX_STATE` since 2026-10: a kernel
+  project of its own that would speed single-output m = 5-6 too
+  (rotation + granulation), not a multi-output feature.
+- *The five-channel backward flush* (1.18-1.25x against single-output at
+  five channels) needs a kernel source change too -- the accumulator is
+  flushed per row change, and rows keyed by channel pair change at every
+  point.  Left as it is.
+
 ### 6. Documentation and reply
 
 - `docs/kernels.md` (the model, the gauge), `docs/benchmarks.md` (the
@@ -245,6 +288,14 @@ Channel terms work from phase 0; this phase is about their speed.
 - A reply to the proposer for sign-off: what shipped, the cost of channel
   terms, why the Kronecker case needs no special path, and that the
   benchmark they named (m = 6) is the slow corner.
+
+**Done 2026-12-01**: `docs/kernels.md` ("Several channels --
+`MultiOutput`", and the one-input section now says a discrete channel is
+not a second input), `docs/benchmarks.md` ("Several channels"),
+`docs/float32.md` (section 6, tied samples), a tutorial section
+("Several channels", pinned by `tests/test_docs.py`), the README, and a
+draft reply in `docs/multi-output-reply.md` -- **not sent**, awaiting
+sign-off.
 
 ## Rough size
 

@@ -528,6 +528,47 @@ member can be any anvil log-density, so a likelihood that is not a GP, or a
 GP anvil-gp does not support, sits beside these. A shared GP
 hyperparameter needs the same spec on every member.
 
+### Several channels
+
+Two bands that see the same variability, at different strengths --
+here band 1 is −0.6 times band 0, with twice its noise:
+
+```python
+rng = np.random.default_rng(7)
+g = sample_ssm(ag.SHOTerm(), [1.2, 5.0, 4.0], 0.02, n, rng)    # shared signal
+tt = np.repeat(t, 2)                       # both bands at every time
+band = np.tile([0, 1], n)
+ee = np.where(band == 0, 0.15, 0.30)
+yy = np.where(band == 0, 1.0, -0.6) * np.repeat(g, 2) + ee * rng.standard_normal(2 * n)
+
+g2 = make_target(ag.MultiOutput([ag.SHOTerm()], n_channels=2), tt, yy, ee,
+                 channel=band)
+g2.names   # ['log_gp_latent0_sigma', 'log_gp_latent0_rho', 'log_gp_latent0_Q',
+           #  'gp_loading0_channel1', 'log_jitter0', 'log_jitter1']
+res = anvil.run(EnsembleKernel(g2.target, seed=2), g2.target,
+                g2.u0(256, seed=1), n_warmup=1000, n_samples=300,
+                seed=3, progress=False)
+```
+
+One GP over both bands: the data are one time-sorted stream with a
+`channel` label per point (simultaneous samples are tied times), and the
+loading `gp_loading0_channel1` is band 1's amplitude as a ratio to band
+0's. It comes out at −0.6015 (+0.0054 / −0.0057); the latent's timescale
+and quality factor are those of a fit to either band alone, sharper. The
+run takes 7 s on the fused kernel. Each band gets its own jitter;
+`n_offset=2` would add an offset each.
+
+Predictions are per band, conditioned on both:
+
+```python
+v2 = g2.transform.model_np(res.get_chain()[-1].astype(np.float64))  # (256, 6)
+mean1, var1 = g2.predict(v2, t_new, channel=1)                       # (256, 500)
+```
+
+`component=0` gives the shared signal's part of a band alone, and a
+`channel_terms=[...]` list gives each band a process of its own, at a
+real cost: the state sizes add ([kernels.md](kernels.md#several-channels--multioutput)).
+
 ## Where to go next
 
 * [kernels.md](kernels.md) — every supported kernel, how to set it up,

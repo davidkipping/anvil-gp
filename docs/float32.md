@@ -212,6 +212,51 @@ amplitude; m <= 3 terms stayed within 0.6. If a held-out posterior at
 m >= 4 reaches kappa in the thousands, lower `GPPolicy.kappa_max` to
 match.
 
+### Several channels: tied samples
+
+A multi-output fit (`MultiOutput`) adds one pattern: channels sampled at
+the same instant. The second of two tied samples arrives at lag 0, where
+the state has not moved, so its one-step variance is the white noise
+alone, and `kappa` at lag 0 is `k(0) / r` -- `sigma^2 / r` for the
+brightest channel, far above `kappa` at the median cadence on bright
+data. `kappa` itself stays the median-cadence one, per channel, the
+largest refused.
+
+Measured 2026-12-01 with `benchmarks/multi_output_kappa_map.py`: data
+drawn at each setting (an SHO latent, N = 4000 epochs, `sigma/yerr` 10 to
+1e4, `rho/dt` 50 to 1000, `Q` 0.5 to 30), error against float64 in
+log-units, maximum per `kappa` bin:
+
+| kappa | single channel | 2 tied, equal | 2 tied, 1 / −0.6 | 5 tied | 2 alternating | 2 tied, a term each (m = 6) |
+|---|---|---|---|---|---|---|
+| **fused kernel** | | | | | | |
+| < 1e4 | 0.0008 | 0.0055 | 0.022 | 0.031 | 0.002 | 0.004 |
+| 1e4 – 1e5 | 0.0007 | 0.009 | 0.031 | 0.030 | 0.002 | 0.058 |
+| 1e5 – 1e6 | 0.003 | 0.011 | 0.015 | 0.078 | 0.003 | 0.52 |
+| > 1e6 | 0.008 | 0.018 | 0.029 | 0.091 | 0.009 | fails |
+| **MLX path** | | | | | | |
+| < 1e4 | 0.85 | 15 | 8.3 | 6.6e3 | 0.87 | 0.21 |
+| 1e4 – 1e6 | 5.3 | 47 | 12 | 4.9e3 | 6.0 | 18 |
+
+**On the fused kernel ties cost nothing that matters**: shared latents
+stay within 0.09 log-units everywhere, tied or not, two channels or
+five, a few times the single-channel figure. Channel terms follow the
+state size, not the ties: a single-output SHO + Matern-3/2 (m = 4) on
+the same draws was 0.21-0.53 near kappa 1e6, worse than a two-channel
+m = 4 fit with ties (0.003-0.017).
+
+**On the MLX path ties are fatal**, and `kappa` does not see it: its
+error follows lag-0 kappa -- at most 0.09 at `sigma/yerr = 10` (lag-0
+kappa up to 1.4e2), up to 16 at 100, up to 137 at 1e3, up to 6.6e3 at
+1e4. It is the dense information-form floor of section 7, which the
+kernel avoids by replaying the filter, made far worse by the zero-lag
+steps. So a multi-output fit with tied samples on the MLX path warns at
+construction and refuses chains whose lag-0 kappa `max_c k0_c / r`
+exceeds 1e3 (`likelihood._MLX_TIED_KAPPA_MAX`), in float32 and in `hi`
+alike. The MLX path serves a multi-output fit only past the kernel's
+state budget (m > 6) or when forced; keeping the stacked state at m <= 6
+keeps it on the kernel, which has no such limit.
+
 ## 7. Compose in the innovation, through the factor
 
 Found 2026-10-23, fixed 2026-10-24 (`46d392d`). Sums of terms (m >= 4: two

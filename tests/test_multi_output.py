@@ -516,3 +516,54 @@ def test_a_simultaneous_cadence_adds_one_row_per_channel():
     gt = make_target(term, t, y, e, channel=ch, policy=KERNEL)
     # (cadence, 3 -> 0) and (0, c -> c + 1) for c = 0, 1, 2
     assert gt.loglike._metal_n_rows == 4
+
+
+# ---------------------------------------------------------------- phase 4
+def _tied_bright(se, C=5, n=1000, seed=3):
+    """C channels sampled together, SHO latent at sigma/yerr = ``se``."""
+    from anvilgp.oracle import sample_ssm
+    rng = np.random.default_rng(seed)
+    ye, dt = 0.15, 0.02
+    g = sample_ssm(ag.SHOTerm(), [se * ye, 250 * dt, 3.0], dt, n, rng)
+    load = np.array([1.0, 0.8, -0.5, 1.2, 0.3])[:C]
+    t, ch = np.repeat(np.arange(n) * dt, C), np.tile(np.arange(C), n)
+    y = load[ch] * np.repeat(g, C) + ye * rng.standard_normal(t.size)
+    term = ag.MultiOutput([ag.SHOTerm()], n_channels=C)
+    pm = ParamMap(kernel=[KernelParam("const", value=x) for x in
+                          [se * ye, 250 * dt, 3.0] + list(load[1:])], n_dim=1)
+    return t, ch, y, np.full(t.size, ye), term, pm
+
+
+@needs_metal
+def test_tied_channels_cost_the_kernel_nothing_in_float32():
+    """docs/float32.md, section 6: five tied channels at sigma/yerr = 1e3
+    (kappa ~2e5) sit on float64 on the kernel as one channel does."""
+    t, ch, y, e, term, pm = _tied_bright(1e3)
+    gp = GPLogLike(None, t, None, y, e, term, pm,
+                   GPPolicy(metal=True, kappa_max=None), channel=ch)
+    v = mx.zeros((1, 1))
+    err = abs(float(np.array(gp(v))[0])
+              - float(np.array(gp.hi(v.astype(mx.float64), refuse=False))[0]))
+    assert err < 0.1, err
+
+
+def test_tied_channels_on_the_mlx_path_are_refused_where_float32_fails():
+    """On the MLX path the error follows lag-0 kappa, k(0)/r: a fit with
+    tied samples there warns at construction, and chains past
+    `_MLX_TIED_KAPPA_MAX` get the failure value -- in float32 and in
+    `hi`, which refuses as the float32 target does.  The kernel does not."""
+    from anvilgp.likelihood import _MLX_TIED_KAPPA_MAX, _FAILED
+    v = mx.zeros((1, 1))
+    for se, refused in ((10.0, False), (100.0, True)):
+        t, ch, y, e, term, pm = _tied_bright(se, C=2, n=300)
+        with pytest.warns(RuntimeWarning, match="simultaneous samples"):
+            gp = GPLogLike(None, t, None, y, e, term, pm, MLX, channel=ch)
+        kt = float(np.array(gp._tie_kappa(v))[0])
+        assert (kt > _MLX_TIED_KAPPA_MAX) == refused
+        assert (float(np.array(gp(v))[0]) <= _FAILED) == refused
+        assert (float(np.array(gp.hi(v.astype(mx.float64)))[0])
+                <= _FAILED) == refused
+        if metal_available():
+            k = GPLogLike(None, t, None, y, e, term, pm, KERNEL, channel=ch)
+            assert not k._tied_mlx
+            assert float(np.array(k(v))[0]) > _FAILED
