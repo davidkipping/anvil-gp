@@ -675,6 +675,10 @@ class GPLogLike:
         lag[0] = 0
         self._metal_uniq_dt = mx.array(uniq32, dtype=mx.float32)
         self._metal_lag = mx.array(lag)
+        #: rows of the kernel's lag table after row 0: the distinct lags,
+        #: or for a multi-output term the distinct (lag, previous channel,
+        #: channel) triples (`_resolve_channel`)
+        self._metal_n_rows = int(uniq32.size)
         # Instrument label per observation, for the kernel's per-instrument
         # jitter.  Always present and always int32: the kernel indexes it
         # unconditionally in the multi-jitter variant, and a zero vector is
@@ -867,6 +871,8 @@ class GPLogLike:
         self._metal_boundary = (self.policy.metal_boundary
                                 or ("sqrt" if sqrt_ok else "dense"))
 
+        if self._multi:
+            lag = self._channel_rows(lag)
         self._lag_np = lag
         # Assigning `metal_block` (a property) builds the kernel's slot map
         # from it, so the map can never disagree with the launch.  Stage R2
@@ -890,7 +896,7 @@ class GPLogLike:
                             if self.policy.metal_block is not None
                             else _auto_metal_block(
                                 self.n_data, kernel_spec.n_state,
-                                int(self._metal_uniq_dt.shape[0])))
+                                self._metal_n_rows))
 
         # Decided once, not per call: whether the fused kernel can serve this
         # problem, and the gradient guard that wraps whichever path does.
@@ -1079,7 +1085,7 @@ class GPLogLike:
         # Row count from the table itself, not `lag.max() + 1`: the two
         # differ at N = 1, where the table still has its constant row 0
         # and one lag row but every observation is lag 0 (stage R2).
-        n_lags = int(self._metal_uniq_dt.shape[0]) + 1
+        n_lags = self._metal_n_rows + 1
         kind, plan = _lag_fold_plan(slag, n_lags)
         self._metal_fold_plan = _fold_plan_mx(kind, plan)
         #: slots the backward's adjoint buffer actually needs, as against
@@ -1139,8 +1145,6 @@ class GPLogLike:
         """Whether this instance can end up on the kernel: asked for, or
         left to the default with a state dimension the kernel holds."""
         from .metal import MAX_STATE
-        if self._multi:
-            return False
         if self.policy.metal is None:
             return self.term.n_state <= MAX_STATE
         return bool(self.policy.metal)
@@ -1150,9 +1154,7 @@ class GPLogLike:
         from .metal import MAX_STATE, metal_available
         if self.policy.metal is False:
             return False, "GPPolicy.metal is off"
-        if self._multi:
-            return False, ("a MultiOutput term does not run on the fused "
-                           "kernel yet (docs/multi-output-plan.md, phase 2)")
+
         if self.term.n_state > MAX_STATE:
             return False, (f"m = {self.term.n_state} exceeds the kernel's "
                            f"register budget (max {MAX_STATE})")
@@ -1201,11 +1203,107 @@ class GPLogLike:
         peaked at 7.5 tables to return two, prepending row 0 made it 9.0,
         and every kernel after that added 0.2 (2026-11-11).
         """
+        if self._multi:
+            return self._channel_front_end(v)
         tabs = self._metal_matrices(v, uniq, tables=True)
         if len(tabs) == 4:
             return tabs
         phi, q, h = tabs
         return (*self._metal_tables(v, phi, q), h, q)
+
+    def _channel_rows(self, lag):
+        """A multi-output term's kernel lag index: one row per distinct
+        (lag, previous channel, channel), row 0 still the first point's.
+        Sets the row tables `_channel_front_end` builds from."""
+        ch = self._chan_np.astype(np.int64)
+        nc = self.term.n_channels
+        n_lag = self._metal_n_rows + 1            # the lag table's rows
+        key = (lag.astype(np.int64) * nc + np.roll(ch, 1)) * nc + ch
+        key[0] = -1
+        uk, inv = np.unique(key[1:], return_inverse=True)
+        rows = np.concatenate([[0], inv.astype(np.int32) + 1]).astype(np.int32)
+        #: per row: its lag (0-based into the distinct lags), the previous
+        #: datum's channel and its own
+        self._row_lag = mx.array((uk // (nc * nc) - 1).astype(np.int32))
+        self._row_prev = mx.array(((uk // nc) % nc).astype(np.int32))
+        self._row_chan = mx.array((uk % nc).astype(np.int32))
+        assert np.all(uk // (nc * nc) >= 1) and np.all(uk // (nc * nc) < n_lag)
+        self._metal_n_rows = int(uk.size)
+        self._metal_lag = mx.array(rows)
+        #: the first datum's channel: row 0's stationary covariance is its
+        #: frame's (`_channel_front_end`)
+        self._chan0 = int(ch[0])
+        return rows
+
+    def _channel_frames(self, htab):
+        """``(M, s)`` for a multi-output term's ``(n, C, m)`` table: an
+        orthogonal ``M_c`` and scale ``s_c`` per channel with ``h_ref M_c =
+        h_c / s_c``, so the state ``x' = s_c M_c x`` is observed by the
+        reference channel's ``h``.  ``M_c`` is the rotation
+        in the plane of ``h_ref`` and ``h_c`` that takes one direction to
+        the other, ``s_c`` signed so the angle is at most 90 degrees: the
+        rotation ``I + K + K^2 / (1 + cos)`` (``K = w u^T - u w^T``) then
+        never nears its pole, and is the identity on the reference channel
+        and wherever ``h_c`` is a positive multiple of ``h_ref``.  Exact:
+        any invertible change of state basis is, and this one is a
+        rotation times a scalar, so it costs float32 nothing.  A channel
+        whose ``h`` vanishes (no process of its own, loading 0) is floored
+        at 1e-12 of the reference's norm."""
+        dtype = htab.dtype
+        m = htab.shape[-1]
+        h0 = htab[:, self.term.ref_channel]                    # (n, m)
+        n0 = mx.sqrt(mx.sum(h0 * h0, -1, keepdims=True))       # (n, 1)
+        u = (h0 / n0)[:, None, :]                              # (n, 1, m)
+        nc_ = mx.sqrt(mx.sum(htab * htab, -1))                 # (n, C)
+        live = nc_ > 1e-12 * n0
+        nc_ = mx.where(live, nc_, 1e-12 * n0)
+        w = mx.where(live[..., None], htab / nc_[..., None], u)
+        cos = mx.sum(u * w, -1)                                # (n, C)
+        sign = mx.where(cos < 0, -1.0, 1.0).astype(dtype)
+        w = w * sign[..., None]
+        cos = cos * sign
+        # K^2 = cos (w u^T + u w^T) - u u^T - w w^T for unit u, w: outer
+        # products only, which `mx.compile` fuses (a batched matmul of
+        # 2 x 2 blocks is a launch of its own)
+        wu = w[..., :, None] * u[..., None, :]
+        uw = u[..., :, None] * w[..., None, :]
+        uu = u[..., :, None] * u[..., None, :]
+        ww = w[..., :, None] * w[..., None, :]
+        c_ = cos[..., None, None]
+        rot = (mx.eye(m, dtype=dtype) + wu - uw
+               + (c_ * (wu + uw) - uu - ww) / (1.0 + c_))       # takes u to w
+        return mx.swapaxes(rot, -1, -2), sign * nc_ / n0
+
+    def _channel_front_end(self, v):
+        """`_metal_front_end` for a multi-output term: the kernel's tables
+        in each datum's channel frame ``x' = s_c M_c x``
+        (`_channel_frames`), row ``k`` being ``(s_c / s_c') M_c Phi(lag)
+        M_c'^T`` and ``s_c^2 M_c Q(lag) M_c^T`` for its (lag, previous
+        channel c', channel c), and row 0's stationary covariance ``s^2 I``
+        in the first datum's frame.  ``h`` is the reference channel's, and
+        the residual, noise and columns are untouched, so the kernel sees a
+        single-output problem.  Returns ``(Phi table, Q table, h, (Q, h
+        table))``: the last for `kappa`, ``Q`` at the distinct lags and the
+        channels' own ``h``."""
+        phi_u, q_u, htab = self._metal_matrices(v, None, tables=False)
+        rot, s = self._channel_frames(htab)
+        n, m, dtype = v.shape[0], self.term.n_state, v.dtype
+        mc = mx.take(rot, self._row_chan, axis=1)              # (n, R, m, m)
+        mp = mx.take(rot, self._row_prev, axis=1)
+        ph = mx.take(phi_u, self._row_lag, axis=1)
+        qq = mx.take(q_u, self._row_lag, axis=1)
+        sc = mx.take(s, self._row_chan, axis=1)[..., None, None]
+        sp = mx.take(s, self._row_prev, axis=1)[..., None, None]
+        mct = mx.swapaxes(mc, -1, -2)
+        pt = mx.concatenate([mx.zeros((n, 1, m, m), dtype=dtype),
+                             (sc / sp) * _mm(_mm(mc, ph),
+                                             mx.swapaxes(mp, -1, -2))],
+                            axis=1)
+        qr = (sc * sc) * _mm(_mm(mc, qq), mct)
+        qr = 0.5 * (qr + mx.swapaxes(qr, -1, -2))
+        s0 = s[:, self._chan0][:, None, None, None]
+        qt = mx.concatenate([(s0 * s0) * mx.eye(m, dtype=dtype), qr], axis=1)
+        return pt, qt, htab[:, self.term.ref_channel], (q_u, htab)
 
     def _metal_matrices(self, v: mx.array, uniq=None, tables=False):
         """``(Phi, Q, h)`` for the lag table, with a chunked backward.
@@ -1373,7 +1471,7 @@ class GPLogLike:
                            formal=self._formal,
                            boundary=self._metal_boundary,
                            ckpt=self.policy.forward_checkpoints)
-        return out, (q, h)
+        return out, (q if self._multi else (q, h))
 
     def _check_mean_fn(self):
         """One two-chain call of ``mean_fn`` at construction, for its type
@@ -2458,6 +2556,11 @@ class GPLogLike:
                 and not self._has_p_inf):
             q, h = (mx.stop_gradient(x) for x in tables)
             qm = q[:, row]
+            if h.ndim == 3:     # a multi-output h table: per channel, largest
+                hqh = mx.sum(h * (qm[:, None] @ h[..., None])[..., 0], -1)
+                return mx.max(mx.sum(h * h, -1) / (
+                    mx.maximum(hqh, 0.0) + mx.min(w, axis=-1, keepdims=True)),
+                    -1)
             hqh = mx.sum(h * (qm @ h[..., None])[..., 0], -1)
             return mx.sum(h * h, -1) / (mx.maximum(hqh, 0.0)
                                         + mx.min(w, axis=-1))
@@ -2598,7 +2701,8 @@ class GPLogLike:
         # `ld` is the plain likelihood of a zero residual, refused and
         # sanitised exactly as `_raw_resid` does it.
         ld = self._refuse_outside_series(v, ld)
-        ld = _sanitize(self._refuse_ill_conditioned(v, ld, (q, h)), pull)
+        ld = _sanitize(self._refuse_ill_conditioned(
+            v, ld, q if self._multi else (q, h)), pull)
         return ld, g, ld
 
     def _raw_resid(self, v: mx.array, resid: mx.array | None) -> mx.array:
@@ -3134,6 +3238,15 @@ class GPLogLike:
         return mx.add(self.hi(v, refuse=refuse),
                       mx.array(self.log_norm_const, dtype=mx.float64),
                       stream=mx.cpu)
+
+
+def _mm(a: mx.array, b: mx.array) -> mx.array:
+    """``a @ b`` for small trailing matrices as unrolled multiply-adds,
+    which `mx.compile` fuses: a batched matmul of 2 x 2 blocks at 1024
+    chains is a kernel launch apiece, and the multi-output front end has
+    several (`GPLogLike._channel_front_end`)."""
+    return sum(a[..., :, k:k + 1] * b[..., k:k + 1, :]
+               for k in range(a.shape[-1]))
 
 
 def _stack(elements) -> Element:

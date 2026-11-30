@@ -250,19 +250,6 @@ def test_refusals():
                        channel_terms=[None, None])
 
 
-def test_not_yet_on_the_kernel():
-    """The kernel declines a multi-output term and says why (phase 2)."""
-    t, ch, y, e = _two_channel()
-    mo = ag.MultiOutput([ag.SHOTerm()], n_channels=2)
-    pm = ParamMap.log([1.0, 1.0, 1.0, 0.5])
-    pm.kernel[3] = KernelParam("linear", 3, ref=0.5)
-    with warnings.catch_warnings():
-        warnings.simplefilter("ignore")
-        gp = GPLogLike(None, t, None, y, e, mo, pm, GPPolicy(), channel=ch)
-    ok, why = gp.metal_eligible()
-    assert not ok and "MultiOutput" in why
-
-
 # ---------------------------------------------------------------- phase 1
 from anvilgp.oracle import dense_lmc_covariance, dense_lmc_gp, dense_lmc_predict
 
@@ -388,3 +375,144 @@ def test_predict_refuses_a_bad_channel_or_component():
                     ParamMap.log([1, 1, 1]), MLX)
     with pytest.raises(ValueError, match="for a MultiOutput"):
         one.predict(np.zeros((1, 3)), [1.0], channel=0)
+
+
+# ---------------------------------------------------------------- phase 2
+from anvilgp.metal import metal_available
+
+needs_metal = pytest.mark.skipif(not metal_available(),
+                                 reason="needs mx.fast.metal_kernel")
+KERNEL = GPPolicy(metal=True)
+
+
+@needs_metal
+@pytest.mark.parametrize("C,Q,ct,tied", [(1, 1, False, False),
+                                         (2, 1, False, True),
+                                         (2, 1, True, True),
+                                         (4, 2, False, False),
+                                         (3, 1, True, False)])
+def test_kernel_value_and_gradient_follow_float64_and_mlx(C, Q, ct, tied):
+    """On the kernel each channel's state is rotated so its h is the
+    reference channel's (`GPLogLike._channel_frames`); the lag table's rows
+    are (lag, previous channel, channel).  Exact, so the kernel's float32
+    sits on float64 as the MLX path's does, and the two gradients agree."""
+    term, pm, t, ch, y, yerr = _problem(C, Q, ct, tied, n=120)
+    k = GPLogLike(None, t, None, y, yerr, term, pm, KERNEL, channel=ch)
+    ml = GPLogLike(None, t, None, y, yerr, term, pm, MLX, channel=ch)
+    assert k._metal_ok, k._metal_why
+    v = _v(pm, 4)
+    hi = np.array(k.hi(v, refuse=False))
+    np.testing.assert_allclose(np.array(k(v)), hi, rtol=0, atol=1e-2)
+    ga = np.array(mx.grad(lambda w: k(w).sum())(v))
+    gb = np.array(mx.grad(lambda w: ml(w).sum())(v))
+    np.testing.assert_allclose(ga, gb, rtol=0, atol=1e-4 * np.abs(gb).max())
+
+
+def _kernel_data(C=3, n=300, seed=0):
+    rng = np.random.default_rng(seed)
+    t = np.repeat(np.arange(n) * 0.01, C)
+    ch = np.tile(np.arange(C), n)
+    load = np.array([1.0, -0.6, 0.4, 0.8, -1.3])[:C]
+    y = (load[ch] * np.sin(t / 0.3) * 1e-3 + np.linspace(-2e-4, 2e-4, C)[ch]
+         + 2e-4 * rng.standard_normal(t.size))
+    return t, ch, y, np.full(t.size, 2e-4)
+
+
+@needs_metal
+@pytest.mark.parametrize("cfg", ["jitter+offsets", "noise", "basis",
+                                 "checkpoints", "dense boundary"])
+def test_kernel_combinations(cfg):
+    import anvilgp.noise as noise
+    t, ch, y, e = _kernel_data()
+    phi = (ch[:, None] == np.arange(3)).astype(float)
+    term = ag.MultiOutput([ag.SHOTerm()],
+                          channel_terms=[None, ag.Matern32Term(), None])
+    kw, pk = {}, {}
+    if cfg == "jitter+offsets":
+        kw = dict(n_offset=3)
+    elif cfg == "noise":
+        kw = dict(noise=noise.error_scale())
+    elif cfg == "basis":
+        kw = dict(linear_basis=lambda vm, x, m0: mx.array(phi))
+    elif cfg == "checkpoints":
+        pk = dict(forward_checkpoints=True)
+    else:
+        pk = dict(metal_boundary="dense")
+    gk = make_target(term, t, y, e, channel=ch,
+                     policy=GPPolicy(metal=True, **pk), **kw)
+    gm = make_target(term, t, y, e, channel=ch,
+                     policy=GPPolicy(metal=False, **pk), **kw)
+    assert gk.loglike._metal_ok
+    u = gk.u0(4, seed=1, spread=0.3)
+    v = mx.array(np.array(gk.transform.to_model(u)), dtype=mx.float32)
+    hi = np.array(gk.loglike.hi(v, refuse=False))
+    np.testing.assert_allclose(np.array(gk.loglike(v)), hi, rtol=0,
+                               atol=3e-3)
+    ga = np.array(mx.grad(lambda w: gk.loglike(w).sum())(v))
+    gb = np.array(mx.grad(lambda w: gm.loglike(w).sum())(v))
+    np.testing.assert_allclose(ga, gb, rtol=0, atol=1e-3 * np.abs(gb).max())
+
+
+def test_channel_frames_map_the_reference_h_to_each_channel():
+    """``h_ref M_c = h_c / s_c`` with ``M_c`` orthogonal, the identity on
+    the reference channel and on a positive multiple of it; a negative
+    multiple takes a negative scale, not a half-turn."""
+    term = ag.MultiOutput([ag.SHOTerm()],
+                          channel_terms=[None, ag.Matern32Term(), None, None])
+    t, ch = np.repeat(np.arange(20) * 0.1, 4), np.tile(np.arange(4), 20)
+    nat = [0.9, 1.1, 2.0, 0.5, 0.7, 0.3, 2.5, -0.8]
+    pm = ParamMap(kernel=[KernelParam("const", value=x) for x in nat], n_dim=1)
+    gp = GPLogLike(None, t, None, np.zeros(t.size), np.full(t.size, 0.1),
+                   term, pm, MLX, channel=ch)
+    with mx.stream(mx.cpu):
+        kp = mx.array(np.array([nat]), dtype=mx.float64)
+        _, _, htab = term.matrices(kp, mx.zeros((1,), dtype=mx.float64))
+        rot, s = gp._channel_frames(htab)
+        rot, s, htab = np.array(rot)[0], np.array(s)[0], np.array(htab)[0]
+    for c in range(4):
+        np.testing.assert_allclose(htab[0] @ rot[c], htab[c] / s[c],
+                                   atol=1e-14)
+        np.testing.assert_allclose(rot[c] @ rot[c].T, np.eye(4), atol=1e-14)
+    np.testing.assert_allclose(rot[0], np.eye(4), atol=0)
+    np.testing.assert_allclose(rot[2], np.eye(4), atol=1e-15)    # 2.5 h_ref
+    np.testing.assert_allclose(rot[3], np.eye(4), atol=1e-15)    # -0.8 h_ref
+    np.testing.assert_allclose(s[[0, 2, 3]], [1.0, 2.5, -0.8], atol=1e-15)
+
+
+@needs_metal
+def test_kernel_with_the_first_datum_off_the_reference_channel():
+    """Row 0 is the first datum's stationary covariance in its own frame,
+    ``s^2 I``: a negative loading and a channel term on the first channel,
+    with the reference channel second."""
+    rng = np.random.default_rng(16)
+    n = 150
+    t = np.repeat(np.arange(n) * 0.04, 3)
+    ch = np.tile([2, 0, 1], n)
+    term = ag.MultiOutput([ag.SHOTerm()], ref_channel=1,
+                          channel_terms=[None, None, ag.Matern32Term()])
+    nat = [0.9, 1.1, 2.0, 0.4, 0.5, 1.7, -0.6]
+    nm = term.n_member_params
+    pm = ParamMap(kernel=[KernelParam("log", i, ref=nat[i]) for i in range(nm)]
+                  + [KernelParam("linear", i, ref=nat[i], scale=0.3)
+                     for i in range(nm, len(nat))], n_dim=len(nat))
+    y, yerr = rng.normal(size=t.size), np.full(t.size, 0.2)
+    k = GPLogLike(None, t, None, y, yerr, term, pm, KERNEL, channel=ch)
+    ml = GPLogLike(None, t, None, y, yerr, term, pm, MLX, channel=ch)
+    v = _v(pm, 4)
+    hi = np.array(k.hi_absolute(v, refuse=False))
+    dense = [dense_lmc_loglike(term, p, t, ch, y, yerr ** 2)
+             for p in _natural(pm, np.array(v))]
+    np.testing.assert_allclose(hi, dense, rtol=0, atol=1e-8)
+    np.testing.assert_allclose(np.array(k.log_prob_absolute(v)), dense,
+                               rtol=0, atol=1e-2)
+    ga = np.array(mx.grad(lambda w: k(w).sum())(v))
+    gb = np.array(mx.grad(lambda w: ml(w).sum())(v))
+    np.testing.assert_allclose(ga, gb, rtol=0, atol=1e-4 * np.abs(gb).max())
+
+
+def test_a_simultaneous_cadence_adds_one_row_per_channel():
+    t, ch, y, e = _kernel_data(C=4)
+    term = ag.MultiOutput([ag.SHOTerm()], n_channels=4)
+    gt = make_target(term, t, y, e, channel=ch, policy=KERNEL)
+    # (cadence, 3 -> 0) and (0, c -> c + 1) for c = 0, 1, 2
+    assert gt.loglike._metal_n_rows == 4

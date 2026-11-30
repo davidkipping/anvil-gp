@@ -154,7 +154,61 @@ After this phase the feature is whole and correct, at MLX-path speed.
   within 1.3x of the proxy above (1.75 ms value, 3.88 ms value +
   gradient); single-output bit-identical and untimed changes under 2%.
 
+**Done 2026-12-01, by another route: no kernel source changed.**  Each
+datum's state is expressed in its channel's frame ``x' = s_c M_c x``,
+with ``M_c`` the rotation in the plane of ``h_ref`` and ``h_c`` that takes
+one direction to the other and ``s_c`` a signed scale, so that ``h_ref
+x' = h_c x``: every channel is then observed through the reference
+channel's ``h`` and the kernel sees a single-output problem
+(`GPLogLike._channel_frames`).  The frames go into the lag table, whose
+rows become the distinct (lag, previous channel, channel) triples, row
+``k`` holding ``(s_c / s_c') M_c Phi M_c'^T`` and ``s_c^2 M_c Q M_c^T``;
+row 0 is the first datum's ``s^2 I`` (`_channel_front_end`).  Exact (an
+invertible change of basis), and a rotation times a scalar costs float32
+nothing: the kernel's float32 value sits on float64 at or below the MLX
+path's, and kernel and MLX gradients agree to ~1e-6 relative (1e-5 with
+a marginalised basis).  ``s_c`` is signed so the rotation's angle is at
+most 90 degrees, away from the formula's pole; it is the identity on the
+reference channel and on any positive multiple of ``h_ref``.  A channel
+whose ``h`` vanishes (no process of its own, loading exactly 0) is
+floored at 1e-12 of the reference norm.  Single-output kernel code is
+untouched, so its values and gradients are bit-identical.
+
+A first version divided each channel's residual and noise by ``s_c``
+instead of scaling the state: exact too, but per-datum arrays and a log
+correction cost 1.46x / 1.59x the proxy at the gate.  `kappa` reading the
+front end's ``Q`` and ``h`` table rather than rebuilding the term's
+matrices, and the front end's 2 x 2 products written as fused
+multiply-adds, took the rest.
+
+Measured (1024 chains, quiet GPU, probe 72.7-74.7 ms; Matern-3/2 latent,
+tied samples, one jitter per channel, value / value + gradient, ms):
+
+| points x channels | single-output, same jitters | multi-output | ratio |
+|---|---|---|---|
+| 2000 x 2 | 1.89 / 4.00 | 2.12 / 4.52 | 1.12 / 1.13 |
+| 2000 x 5 | 4.46 / 8.70 | 4.97 / 10.87 | 1.12 / 1.25 |
+| 20000 x 2 | 16.38 / 33.20 | 16.57 / 33.98 | 1.01 / 1.02 |
+| 20000 x 5 | 37.97 / 76.33 | 40.76 / 90.40 | 1.07 / 1.18 |
+
+Gate (2 x 2000, against the proxy's single jitter, 1.75 / 3.88): 2.25 /
+4.76, 1.29x / 1.23x -- passed.  What remains at five channels is in the
+backward kernel itself (61.6 -> 75.1 ms at 20000 x 5): it flushes its
+per-row adjoint accumulator when the row changes, and rows keyed by the
+channel pair change at every point of a five-channel cadence, against
+two in five single-output.  The channel-term cases (m = 4, 6) are within
+1.01-1.06x of the proxy: their cost is the stacked state, as measured
+before any code.
+
 ### 3. Fused kernel: the rest of the family
+
+**Done with phase 2**: forward checkpoints and the replays, the
+square-root and dense boundaries, the multi-column filter (`scan_gram`,
+marginalised bases, shared or per chain), noise models and per-channel
+jitters and offsets all run unchanged on the rotated tables, each pinned
+against float64 and the MLX path in `tests/test_multi_output.py`.
+
+Original plan:
 
 - Forward checkpoints and the replay kernels, the square-root boundary,
   the multi-column filter (`scan_gram`, marginalised bases).
