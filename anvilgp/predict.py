@@ -234,6 +234,10 @@ def _beta_posterior(gp, gram):
 
 
 def _check(gp, v):
+    if getattr(gp, "_multi", False):
+        raise NotImplementedError(
+            "predict, apply_inverse and linear_posterior for a MultiOutput "
+            "term arrive in phase 1 of docs/multi-output-plan.md")
     v = np.asarray(v, dtype=np.float64)
     if v.ndim != 2 or v.shape[1] != gp.param_map.n_dim:
         raise ValueError(f"v must be (n_chains, {gp.param_map.n_dim}), "

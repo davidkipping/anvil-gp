@@ -32,6 +32,7 @@ from .terms import (
     ComplexTerm,
     Matern32Term,
     Matern52Term,
+    MultiOutput,
     RealTerm,
     RotationTerm,
     SHOTerm,
@@ -47,6 +48,6 @@ __all__ = [
     "GPLogLike", "GPPolicy", "ParamMap", "KernelParam", "a64",
     "priors", "oracle", "noise", "predict",
     "Term", "TermSum", "RealTerm", "SHOTerm", "ComplexTerm", "TermConvolution",
-    "Matern32Term", "Matern52Term", "RotationTerm",
+    "Matern32Term", "Matern52Term", "RotationTerm", "MultiOutput",
     "from_celerite_coefficients",
 ]

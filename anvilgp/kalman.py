@@ -49,18 +49,19 @@ def sequential_loglike(phi: mx.array, q: mx.array, h: mx.array, y: mx.array,
         c_pred = mx.matmul(p_i, mx.matmul(cov, mx.swapaxes(p_i, -1, -2))) + q[:, i]
         c_pred = 0.5 * (c_pred + mx.swapaxes(c_pred, -1, -2))
 
-        ch = mx.sum(c_pred * h[:, None, :], axis=-1)          # (n, m)
+        h_i = h if h.ndim == 2 else h[:, i]                   # per datum
+        ch = mx.sum(c_pred * h_i[:, None, :], axis=-1)        # (n, m)
         # clamp the predicted variance term, not the sum: `r_var` is exact
         # and strictly positive, so this leaves s >= r_var > 0.  Matches
         # `elements.leaf_elements`, which clamps its own variance term.
-        hch = mx.sum(h * ch, axis=-1)                         # (n,)
+        hch = mx.sum(h_i * ch, axis=-1)                         # (n,)
         if formal:
             s = hch + r_var[:, i]
         else:
             s = mx.maximum(hch, mx.zeros_like(hch)) + r_var[:, i]
             if s_floor is not None:
                 s = mx.maximum(s, s_floor[i])
-        v = y[:, i] - mx.sum(h * m_pred, axis=-1)
+        v = y[:, i] - mx.sum(h_i * m_pred, axis=-1)
         gain = ch / s[:, None]
         mean = m_pred + gain * v[:, None]
         cov = c_pred - gain[:, :, None] * ch[:, None, :]

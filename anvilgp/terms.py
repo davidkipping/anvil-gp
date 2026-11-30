@@ -87,7 +87,7 @@ from .special import (
 __all__ = [
     "Term", "TermSum", "RealTerm", "SHOTerm", "ComplexTerm",
     "Matern32Term", "Matern52Term", "RotationTerm", "TermConvolution",
-    "from_celerite_coefficients", "MAX_FDELTA",
+    "from_celerite_coefficients", "MAX_FDELTA", "MultiOutput",
 ]
 
 _TWO_PI = 2.0 * math.pi
@@ -890,6 +890,12 @@ class TermConvolution(Term):
         self.delta = float(delta)
         if self.delta <= 0.0:
             raise ValueError(f"delta must be > 0, got {self.delta}")
+        if isinstance(term, MultiOutput):
+            raise TypeError(
+                "a MultiOutput cannot be convolved: its channels may have "
+                "different exposures, and the convolution's stationary "
+                "covariance is not the identity the multi-output form "
+                "assumes")
         # probe the wrapped term now, so an unsupported one fails here
         # rather than inside a sampler.  The generator, *not* the celerite
         # coefficients: this route is a matrix function of `F`, and needing
@@ -1414,6 +1420,11 @@ class TermSum(Term):
                     "sum instead, e.g. TermConvolution(SHOTerm() + "
                     "Matern32Term(), delta) rather than "
                     "TermConvolution(SHOTerm(), delta) + Matern32Term()")
+        for t in terms:
+            if isinstance(t, MultiOutput):
+                raise TypeError(
+                    "a MultiOutput cannot be a member of a sum; put the "
+                    "extra process in its `latent` or `channel_terms`")
         self.terms = tuple(terms)
         self.n_state = sum(t.n_state for t in terms)
         names: list[str] = []
@@ -1477,3 +1488,193 @@ class TermSum(Term):
             out = out + t.value_np(np.asarray(p)[off:off + k], tau)
             off += k
         return out
+
+
+# ---------------------------------------------------------------------------
+# Multi-output (coregionalised): several channels, shared latent processes
+# ---------------------------------------------------------------------------
+
+
+class MultiOutput(Term):
+    """The linear model of coregionalisation over ``C`` channels.
+
+    ::
+
+        f_c(t) = sum_q a_{c,q} g_q(t) + h_c(t)
+        K_cc'(t, t') = sum_q a_{c,q} a_{c',q} k_q(t, t') + delta_cc' k_{h_c}
+
+    ``latent`` are the processes ``g_q`` every channel shares, ``channel_terms``
+    (one entry per channel, ``None`` for none) the processes ``h_c`` each
+    channel has alone.  The data of all channels are one time-ordered
+    stream, each datum labelled by its channel (``GPLogLike(channel=...)``);
+    simultaneous samples are tied timestamps, which are legal everywhere.
+
+    **State-space form.**  The state stacks every latent and every channel
+    process (block-diagonal ``Phi`` and ``Q``, as :class:`TermSum`), and the
+    observation vector depends on the datum's channel::
+
+        h_c = [a_{c,1} h_1, ..., a_{c,Q} h_Q, 0, ..., h_{h_c}, ..., 0]
+
+    so :meth:`matrices` returns ``h`` as a **table** ``(n_chains, C, m)``,
+    one row per channel, where every other term returns ``(n_chains, m)``.
+    That is the only difference, and the likelihood looks each datum's row
+    up by its channel.  Cost is O(N m^3) in the *stacked* m: shared latents
+    are about as cheap as one channel; each channel term adds its states,
+    measured 8x at m = 4 and 50-100x at m = 6 against independent fits
+    (docs/multi-output-plan.md).
+
+    **Parameters and the gauge.**  The members' own parameters, latents
+    first, then channel terms (natural units, each member's own names), then
+    the loadings: for each latent ``q`` and each channel ``c`` other than
+    ``ref_channel``, ``a_{c,q}``.  The latent's amplitude and its loadings are
+    degenerate, and so is its sign, so the reference channel's loading is
+    fixed at **1** and the latent keeps its own sampled amplitude: the other
+    loadings are signed **ratios** to the reference channel, which is what a
+    chromatic comparison reads.  A latent absent from the reference channel
+    has unbounded ratios everywhere else, so choose a ``ref_channel`` every
+    latent is present in.
+
+    Not supported: a :class:`TermConvolution` inside or around it (channels
+    may have different exposures), or one inside a :class:`TermSum`.
+    """
+
+    def __init__(self, latent, n_channels: int | None = None,
+                 channel_terms=None, ref_channel: int = 0):
+        latent = list(latent) if isinstance(latent, (list, tuple)) else [latent]
+        if not latent:
+            raise ValueError("MultiOutput needs at least one latent process")
+        if channel_terms is not None:
+            channel_terms = list(channel_terms)
+            if n_channels is not None and n_channels != len(channel_terms):
+                raise ValueError(
+                    f"n_channels = {n_channels} but channel_terms has "
+                    f"{len(channel_terms)} entries (one per channel, None "
+                    f"for a channel with no process of its own)")
+            n_channels = len(channel_terms)
+        if n_channels is None or int(n_channels) < 1:
+            raise ValueError("MultiOutput needs n_channels >= 1, or "
+                             "channel_terms with one entry per channel")
+        n_channels = int(n_channels)
+        if channel_terms is None:
+            channel_terms = [None] * n_channels
+        if not 0 <= int(ref_channel) < n_channels:
+            raise ValueError(f"ref_channel = {ref_channel} is not one of the "
+                             f"{n_channels} channels")
+        for t in latent + [c for c in channel_terms if c is not None]:
+            if not isinstance(t, Term):
+                raise TypeError(f"MultiOutput members must be Terms, got "
+                                f"{type(t).__name__}")
+            if isinstance(t, (TermConvolution, MultiOutput)) or (
+                    isinstance(t, TermSum)
+                    and any(isinstance(s, TermConvolution) for s in t.terms)):
+                raise TypeError(
+                    f"a {type(t).__name__} cannot be a member of a "
+                    f"MultiOutput: exposure-time convolution and nested "
+                    f"multi-output terms are not supported")
+        self.latent = tuple(latent)
+        self.channel_terms = tuple(channel_terms)
+        self.n_channels = n_channels
+        self.ref_channel = int(ref_channel)
+        #: every member in state order: latents, then channel terms
+        self.members = self.latent + tuple(c for c in channel_terms
+                                           if c is not None)
+        #: the channel each channel-term member belongs to, in state order
+        self._member_channel = tuple(c for c, t in enumerate(channel_terms)
+                                     if t is not None)
+        self.n_state = sum(t.n_state for t in self.members)
+        names: list[str] = []
+        for q, t in enumerate(self.latent):
+            names.extend(f"latent{q}:{n}" for n in t.param_names)
+        for c, t in enumerate(channel_terms):
+            if t is not None:
+                names.extend(f"channel{c}:{n}" for n in t.param_names)
+        #: (latent, channel) of each loading column, in parameter order
+        self.loading_index = tuple(
+            (q, c) for q in range(len(self.latent))
+            for c in range(n_channels) if c != self.ref_channel)
+        names.extend(f"loading{q}:channel{c}" for q, c in self.loading_index)
+        self.param_names = tuple(names)
+        #: position of the first loading in the parameter vector
+        self.n_member_params = sum(t.n_params for t in self.members)
+
+    @property
+    def block_sizes(self) -> tuple[int, ...]:
+        out: list[int] = []
+        for t in self.members:
+            out.extend(getattr(t, "block_sizes", (t.n_state,)))
+        return tuple(out)
+
+    def reversal_signs(self) -> tuple[int, ...] | None:
+        parts = [t.reversal_signs() for t in self.members]
+        return (None if any(s is None for s in parts)
+                else tuple(x for s in parts for x in s))
+
+    def loadings(self, p: mx.array) -> mx.array:
+        """``(n_chains, C, Q)``, the reference channel's row exactly 1."""
+        n = p.shape[0]
+        nq, nc = len(self.latent), self.n_channels
+        one = mx.ones((n, 1), dtype=p.dtype)
+        cols = []
+        k = self.n_member_params
+        for q in range(nq):
+            for c in range(nc):
+                if c == self.ref_channel:
+                    cols.append(one)
+                else:
+                    cols.append(p[:, k:k + 1])
+                    k += 1
+        # built latent-major; reorder to (n, C, Q)
+        return mx.swapaxes(mx.concatenate(cols, -1).reshape(n, nq, nc), 1, 2)
+
+    def obs_table(self, p: mx.array, hs) -> mx.array:
+        """``(n_chains, C, m)`` from the members' own ``h`` (state order)."""
+        n = p.shape[0]
+        a = self.loadings(p)
+        rows = []
+        for j, hj in enumerate(hs):
+            hj = mx.broadcast_to(hj, (n, hj.shape[-1]))
+            if j < len(self.latent):
+                rows.append(a[:, :, j:j + 1] * hj[:, None, :])
+            else:
+                c = self._member_channel[j - len(self.latent)]
+                sel = np.zeros((1, self.n_channels, 1), dtype=np.float32)
+                sel[0, c, 0] = 1.0
+                rows.append(mx.array(sel, dtype=p.dtype) * hj[:, None, :])
+        return mx.concatenate(rows, axis=-1)
+
+    def matrices_blocks(self, p: mx.array, dt: mx.array):
+        if dt.ndim == 1:
+            dt = dt[None, :]
+        phis, qs, hs = [], [], []
+        off = 0
+        for t in self.members:
+            k = t.n_params
+            ph, qq, hh = t.matrices_blocks(p[..., off:off + k], dt)
+            phis.extend(ph)
+            qs.extend(qq)
+            hs.append(hh)
+            off += k
+        return phis, qs, self.obs_table(p, hs)
+
+    def matrices(self, p: mx.array, dt: mx.array):
+        phis, qs, h = self.matrices_blocks(p, dt)
+        return _block_diag(*phis), _block_diag(*qs), h
+
+    def member_params(self, p):
+        """The members' natural-unit parameter slices, in state order."""
+        out, off = [], 0
+        for t in self.members:
+            out.append(p[..., off:off + t.n_params])
+            off += t.n_params
+        return out
+
+    def value_np(self, p, tau):
+        raise TypeError("a MultiOutput covariance depends on the channels; "
+                        "use anvilgp.oracle.dense_lmc_covariance")
+
+    def __add__(self, other):
+        raise TypeError("a MultiOutput cannot be summed with another term; "
+                        "put the extra process in `latent` (shared by every "
+                        "channel) or in `channel_terms`")
+
+    __radd__ = __add__

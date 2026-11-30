@@ -513,7 +513,7 @@ class GPLogLike:
     def __init__(self, mean_fn, t, x_mean, y, yerr, kernel_spec: Term,
                  param_map: ParamMap, policy: GPPolicy | None = None,
                  noise_fn=None, linear_basis=None, linear_prior=None,
-                 held_out=None):
+                 held_out=None, channel=None):
         self.mean_fn = mean_fn
         self.noise_fn = noise_fn
         #: ``linear_basis(v_mean, x, m0) -> Phi (n_chains, m, p)``: linear
@@ -564,6 +564,10 @@ class GPLogLike:
                 "`noise_fn` (see `anvilgp.noise.scale_and_jitter`).")
         self.term = kernel_spec
         self.param_map = param_map
+        #: whether the term is a `~anvilgp.terms.MultiOutput`: its observation
+        #: vector is a table, one row per channel, looked up per datum by
+        #: ``channel`` (`leaf_inputs`)
+        self._multi = isinstance(kernel_spec, terms.MultiOutput)
         #: The columns of ``v`` whose reference point is ``v = 0`` by
         #: construction -- the GP's own kernel, jitter and offset parameters.
         #: The infeasible-region sentinel slopes towards that point; see
@@ -705,6 +709,7 @@ class GPLogLike:
         self._noise_x32 = mx.array(self._noise_x64.astype(np.float32))
         self._check_mean_fn()
         self._cache_shared_basis()
+        self._resolve_channel(channel, held_out)
         self._resolve_held_out(held_out)
         inst = param_map.instrument
         if inst is not None:
@@ -969,6 +974,9 @@ class GPLogLike:
         if get_mat is None:
             get_mat = self._matrices_fn(pm.kernel_params(v), dt, None)
         phi, q, h = get_mat(s, e)
+        if h.ndim == 3:
+            # a multi-output term's (n, C, m) table: each datum's row
+            h = mx.take(h, self._chan32[s:e], axis=1)
         if s == 0:
             pin = (self._p_inf(pm.kernel_params(v), dtype)
                    if self._has_p_inf else None)
@@ -1131,6 +1139,8 @@ class GPLogLike:
         """Whether this instance can end up on the kernel: asked for, or
         left to the default with a state dimension the kernel holds."""
         from .metal import MAX_STATE
+        if self._multi:
+            return False
         if self.policy.metal is None:
             return self.term.n_state <= MAX_STATE
         return bool(self.policy.metal)
@@ -1140,6 +1150,9 @@ class GPLogLike:
         from .metal import MAX_STATE, metal_available
         if self.policy.metal is False:
             return False, "GPPolicy.metal is off"
+        if self._multi:
+            return False, ("a MultiOutput term does not run on the fused "
+                           "kernel yet (docs/multi-output-plan.md, phase 2)")
         if self.term.n_state > MAX_STATE:
             return False, (f"m = {self.term.n_state} exceeds the kernel's "
                            f"register budget (max {MAX_STATE})")
@@ -1495,6 +1508,47 @@ class GPLogLike:
             self._prior_prec_eff = a.T @ self._prior_prec @ a
             self._prior_logdet_eff = (self._prior_logdet
                                       - 2.0 * self._basis_logdet_a)
+
+    def _resolve_channel(self, channel, held_out) -> None:
+        """Validate ``channel`` against a multi-output term; ``_chan32`` is
+        each datum's channel, int32, or None for a single-output term."""
+        self._chan_np = self._chan32 = None
+        if not self._multi:
+            if channel is not None:
+                raise ValueError(
+                    "`channel` labels the data of a multi-output term, but "
+                    f"the term is a {type(self.term).__name__}; use "
+                    "anvilgp.MultiOutput, or label instruments with "
+                    "param_map.instrument")
+            return
+        if channel is None:
+            raise ValueError(
+                "a MultiOutput term needs `channel`: one integer label per "
+                "datum saying which channel it belongs to")
+        lab = np.asarray(channel)
+        if lab.shape != (self.n_data,):
+            raise ValueError(f"channel has shape {lab.shape}, expected "
+                             f"({self.n_data},): one label per datum")
+        if lab.dtype.kind not in "iu" and not (
+                lab.dtype.kind in "fb" and np.all(lab == np.round(lab))):
+            raise ValueError(f"channel must be integer labels, got dtype "
+                             f"{lab.dtype}")
+        lab = lab.astype(np.int64)
+        nc = self.term.n_channels
+        if lab.min() < 0 or lab.max() >= nc:
+            raise ValueError(
+                f"channel labels run {lab.min()}..{lab.max()} but the term "
+                f"has {nc} channels (0..{nc - 1})")
+        if held_out is not None:
+            raise NotImplementedError(
+                "held_out with a MultiOutput term is not supported "
+                "(docs/multi-output-plan.md)")
+        if self.linear_basis is not None:
+            raise NotImplementedError(
+                "linear_basis with a MultiOutput term arrives in phase 1 of "
+                "docs/multi-output-plan.md")
+        self._chan_np = lab.astype(np.int32)
+        self._chan32 = mx.array(self._chan_np)
 
     def _resolve_held_out(self, held_out) -> None:
         """The fixed partition into S and the held-out M, and what
@@ -2417,11 +2471,15 @@ class GPLogLike:
         p_inf = self.term.p_inf_blocks(kp)
         k0 = hqh = 0.0
         off = 0
+        # A multi-output term's h is a table, one row per channel; each
+        # channel gets its own kappa below and the largest is returned.
+        table = h.ndim == 3
         for b, qb in enumerate(qs):
             mb = qb.shape[-1]
-            hb = h[:, off:off + mb]
+            hb = h[..., off:off + mb]
             off += mb
-            hqh = hqh + mx.sum(hb * (qb[:, 0] @ hb[..., None])[..., 0], -1)
+            qm = qb[:, 0][:, None] if table else qb[:, 0]
+            hqh = hqh + mx.sum(hb * (qm @ hb[..., None])[..., 0], -1)
             pb = hb if p_inf is None else (p_inf[b] @ hb[..., None])[..., 0]
             k0 = k0 + mx.sum(hb * pb, -1)
         # A convolved term adds its zero-lag correction c to every
@@ -2441,6 +2499,9 @@ class GPLogLike:
         # h Q h^T can come out slightly negative in float32 (see the clamp
         # in elements.py), and the formal one can be genuinely negative; the
         # one-step variance it stands for is not, so floor it at zero.
+        if table:
+            return mx.max(k0 / (mx.maximum(hqh, 0.0)
+                                + mx.min(w, axis=-1, keepdims=True)), -1)
         return k0 / (mx.maximum(hqh, 0.0) + mx.min(w, axis=-1))
 
     def _refuse_ill_conditioned(self, v: mx.array, out: mx.array,

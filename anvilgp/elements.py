@@ -214,6 +214,12 @@ def first_point(phi, q, dtype=None, p_inf=None):
     return fix(phi, q, p_inf)
 
 
+def _per_datum_h(h):
+    """``h`` as ``(n, 1 or K, m)``: one observation vector per chain, shared
+    by every datum, or one per datum (a multi-output term's channel rows)."""
+    return h[:, None, :] if h.ndim == 2 else h
+
+
 def leaf_elements(phi: mx.array, q: mx.array, h: mx.array, y: mx.array,
                   r_var: mx.array, r_ref: mx.array,
                   s_floor: mx.array | None = None, formal: bool = False
@@ -224,7 +230,9 @@ def leaf_elements(phi: mx.array, q: mx.array, h: mx.array, y: mx.array,
     ``(kappa, z, g)`` that :func:`combine_leaf` needs to skip both
     Choleskys.  Callers that only want the element take ``[0]``.
 
-    ``phi``, ``q``: (n, K, m, m).  ``h``: (n, m).  ``y``: (n, K) residuals
+    ``phi``, ``q``: (n, K, m, m).  ``h``: (n, m), or (n, K, m) for an
+    observation vector per datum (`~anvilgp.terms.MultiOutput`, each datum's
+    channel row).  ``y``: (n, K) residuals
     (data minus mean model).  ``r_var``: (n, K) observation variance
     ``yerr^2 + jitter^2`` -- ``yerr`` alone is *not* the diagonal once a
     jitter is being sampled.  ``r_ref``: (K,) the float64 host reference
@@ -260,8 +268,9 @@ def leaf_elements(phi: mx.array, q: mx.array, h: mx.array, y: mx.array,
     # gradient.  `m` is a trace-time constant, so the loop unrolls into the
     # graph and nothing here is dynamic.
     _m = h.shape[-1]
-    hphi = sum(h[:, None, i, None] * phi[:, :, i, :] for i in range(_m))
-    qh = sum(q[:, :, :, j] * h[:, None, None, j] for j in range(_m))
+    hk = _per_datum_h(h)                                   # (n, 1 or K, m)
+    hphi = sum(hk[:, :, i, None] * phi[:, :, i, :] for i in range(_m))
+    qh = sum(q[:, :, :, j] * hk[:, :, None, j] for j in range(_m))
     # `h Q h^T` is a variance, hence non-negative in exact arithmetic, and
     # float32 can round it slightly negative in the dense-cadence corner.
     # Clamp *it*, not the sum: `r_var` beside it is exact and strictly
@@ -285,7 +294,7 @@ def leaf_elements(phi: mx.array, q: mx.array, h: mx.array, y: mx.array,
     # path takes the sum as it is.  If the *sum* is not positive the
     # representation has genuinely failed, and the log and rsqrt below turn
     # that into a NaN the likelihood refuses.
-    hqh = sum(h[:, None, i] * qh[:, :, i] for i in range(_m))
+    hqh = sum(hk[:, :, i] * qh[:, :, i] for i in range(_m))
     if formal:
         s_q = hqh + r_var
     else:
@@ -713,17 +722,18 @@ def leaf_parts(phi_blocks, q_blocks, h, y, r_var, r_ref, s_floor=None,
     # for the same reason as `leaf_elements`: the reduction kernels over a
     # size-m axis cost about twice the unrolled form.  The block sizes are
     # trace-time constants, so both loops unroll into the graph.
+    hk = _per_datum_h(h)                                   # (n, 1 or K, m)
     hphi = mx.concatenate(
-        [sum(h[:, None, o + i, None] * b[:, :, i, :]
+        [sum(hk[:, :, o + i, None] * b[:, :, i, :]
              for i in range(b.shape[-1]))
          for b, o in zip(phi_blocks, _offsets(phi_blocks))], axis=-1)
     qh = mx.concatenate(
-        [sum(b[:, :, :, j] * h[:, None, None, o + j]
+        [sum(b[:, :, :, j] * hk[:, :, None, o + j]
              for j in range(b.shape[-1]))
          for b, o in zip(q_blocks, _offsets(q_blocks))], axis=-1)
     # clamp the variance term, not the sum, and not at all on the formal
     # path -- see `leaf_elements`
-    hqh = sum(h[:, None, i] * qh[:, :, i] for i in range(h.shape[-1]))
+    hqh = sum(hk[:, :, i] * qh[:, :, i] for i in range(h.shape[-1]))
     if formal:
         s_q = hqh + r_var
     else:

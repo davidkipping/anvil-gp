@@ -24,7 +24,8 @@ import numpy as np
 
 __all__ = ["dense_covariance", "dense_loglike", "dense_predict", "sample_ssm",
            "celerite2_loglike", "dense_masked_covariance",
-           "dense_masked_loglike"]
+           "dense_masked_loglike", "dense_lmc_gp", "dense_lmc_covariance",
+           "dense_lmc_loglike", "dense_lmc_predict"]
 
 
 def dense_covariance(term, p, t, yerr, jitter=0.0) -> np.ndarray:
@@ -96,6 +97,80 @@ def dense_masked_loglike(term, p, t, r, noise_var, mask) -> float:
     a = np.linalg.solve(lo, np.asarray(r, np.float64))
     return float(-0.5 * a @ a - np.sum(np.log(np.diag(lo)))
                  - 0.5 * sig.shape[0] * np.log(2.0 * np.pi))
+
+
+def _lmc_parts(term, p):
+    """Members' parameter vectors and the loadings ``(C, Q)``, float64."""
+    import mlx.core as mx
+    p = np.asarray(p, dtype=np.float64).ravel()
+    with mx.stream(mx.cpu):
+        a = np.array(term.loadings(mx.array(p[None], dtype=mx.float64)))[0]
+    parts, off = [], 0
+    for t in term.members:
+        parts.append(p[off:off + t.n_params])
+        off += t.n_params
+    return parts, a
+
+
+def dense_lmc_gp(term, p, t1, c1, t2=None, c2=None) -> np.ndarray:
+    """The multi-output GP covariance between ``(t1, c1)`` and ``(t2, c2)``
+    (`anvilgp.terms.MultiOutput`), built from each member's own
+    ``value_np`` -- no state-space algebra::
+
+        K_cc'(t, t') = sum_q a_cq a_c'q k_q(|t - t'|) + delta_cc' k_hc
+
+    ``c1``, ``c2`` are integer channel labels; the noise is not included.
+    """
+    t1 = np.asarray(t1, np.float64).ravel()
+    c1 = np.asarray(c1).ravel().astype(int)
+    t2 = t1 if t2 is None else np.asarray(t2, np.float64).ravel()
+    c2 = c1 if c2 is None else np.asarray(c2).ravel().astype(int)
+    tau = np.abs(t1[:, None] - t2[None, :])
+    parts, a = _lmc_parts(term, p)
+    k = np.zeros(tau.shape)
+    for q, lat in enumerate(term.latent):
+        kq = np.asarray(lat.value_np(parts[q], tau.ravel()),
+                        np.float64).reshape(tau.shape)
+        k += np.outer(a[c1, q], a[c2, q]) * kq
+    j = len(term.latent)
+    for c, ct in enumerate(term.channel_terms):
+        if ct is None:
+            continue
+        kc = np.asarray(ct.value_np(parts[j], tau.ravel()),
+                        np.float64).reshape(tau.shape)
+        k += np.outer(c1 == c, c2 == c) * kc
+        j += 1
+    return k
+
+
+def dense_lmc_covariance(term, p, t, channel, noise_var) -> np.ndarray:
+    """``K + diag(noise_var)`` for a multi-output term, float64."""
+    return (dense_lmc_gp(term, p, t, channel)
+            + np.diag(np.asarray(noise_var, np.float64)))
+
+
+def dense_lmc_loglike(term, p, t, channel, r, noise_var) -> float:
+    """Absolute float64 ``log N(r; 0, K + W)`` for a multi-output term, by
+    dense Cholesky.  O(N^3)."""
+    k = dense_lmc_covariance(term, p, t, channel, noise_var)
+    lo = np.linalg.cholesky(k)
+    z = np.linalg.solve(lo, np.asarray(r, np.float64))
+    return float(-0.5 * z @ z - np.sum(np.log(np.diag(lo)))
+                 - 0.5 * k.shape[0] * np.log(2.0 * np.pi))
+
+
+def dense_lmc_predict(term, p, t, channel, r, noise_var, t_pred, c_pred):
+    """Posterior mean and variance of channel ``c_pred`` (a label or one
+    per point) at ``t_pred``, conditioned on every channel's data."""
+    t_pred = np.asarray(t_pred, np.float64).ravel()
+    c_pred = np.broadcast_to(np.asarray(c_pred), t_pred.shape)
+    k = dense_lmc_covariance(term, p, t, channel, noise_var)
+    lo = np.linalg.cholesky(k)
+    ks = dense_lmc_gp(term, p, t_pred, c_pred, t, channel)
+    alpha = np.linalg.solve(lo.T, np.linalg.solve(lo, np.asarray(r, np.float64)))
+    v = np.linalg.solve(lo, ks.T)
+    kss = np.diag(dense_lmc_gp(term, p, t_pred, c_pred))
+    return ks @ alpha, kss - np.sum(v * v, axis=0)
 
 
 def celerite2_loglike(c2term, t, y, yerr, jitter=0.0) -> float:

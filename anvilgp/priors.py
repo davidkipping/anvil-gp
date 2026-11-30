@@ -54,8 +54,8 @@ import mlx.core as mx
 import numpy as np
 
 from .likelihood import KernelParam, ParamMap
-from .terms import (Matern32Term, Matern52Term, RealTerm, RotationTerm,
-                    SHOTerm, Term, TermConvolution, TermSum)
+from .terms import (Matern32Term, Matern52Term, MultiOutput, RealTerm,
+                    RotationTerm, SHOTerm, Term, TermConvolution, TermSum)
 
 __all__ = ["Hyper", "SpecHint", "default_hypers", "build_param_map",
            "make_log_prior", "periodogram_period", "data_references",
@@ -136,13 +136,24 @@ def _log_rho_bounds(ref: dict):
 
 
 def default_hypers(term: Term, t, y, yerr, prefix: str = "gp",
-                   period_ref: float | None = None) -> list[Hyper]:
+                   period_ref: float | None = None,
+                   channel=None) -> list[Hyper]:
     """Default :class:`Hyper` for every parameter of ``term``, in term order.
 
     ``period_ref`` seeds a :class:`~anvilgp.terms.RotationTerm`; pass the
     peak from :func:`periodogram_period` so the chains start inside one
     harmonic rather than spread over P, P/2 and 2P.
+
+    A :class:`~anvilgp.terms.MultiOutput` needs ``channel``, the datum
+    labels.  Each latent takes its defaults from the reference channel's
+    data (its loading there is 1, so its amplitude is that channel's), each
+    channel term from its own channel's, and each loading -- a signed ratio
+    to the reference channel -- is linear about 0 with a scale of the two
+    channels' rms ratio and a N(0, 3^2) prior, like a mean offset.
     """
+    if isinstance(term, MultiOutput):
+        return _multi_output_hypers(term, t, y, yerr, prefix, period_ref,
+                                    channel)
     if isinstance(term, TermConvolution):
         # Exposure time rescales the amplitudes and leaves every parameter
         # the wrapped term's, so its defaults are the wrapped term's.
@@ -189,6 +200,43 @@ def default_hypers(term: Term, t, y, yerr, prefix: str = "gp",
                 Hyper(f"logit_{prefix}_f", link="logit",
                       prior=("normal", 0.0, 2.0))]
     raise TypeError(f"no default hyperparameters for {type(term).__name__}")
+
+
+def _multi_output_hypers(term, t, y, yerr, prefix, period_ref, channel):
+    if channel is None:
+        raise ValueError("default hyperparameters for a MultiOutput term "
+                         "need `channel`, the datum labels")
+    t, y, yerr = (np.asarray(a, dtype=np.float64) for a in (t, y, yerr))
+    ch = np.asarray(channel).astype(int)
+
+    def sub(c):
+        k = ch == c
+        if k.sum() < 2:
+            raise ValueError(
+                f"channel {c} has {int(k.sum())} data point(s); default "
+                f"hyperparameters need at least 2 per channel (supply them "
+                f"explicitly otherwise)")
+        return t[k], y[k], yerr[k]
+
+    def scale(c):
+        _, yc, ec = sub(c)
+        return max(float(np.sqrt(np.mean((yc - yc.mean()) ** 2))),
+                   float(np.median(ec)))
+
+    r = term.ref_channel
+    out: list[Hyper] = []
+    for q, lat in enumerate(term.latent):
+        out.extend(default_hypers(lat, *sub(r), f"{prefix}_latent{q}",
+                                  period_ref))
+    for c, ct in enumerate(term.channel_terms):
+        if ct is not None:
+            out.extend(default_hypers(ct, *sub(c), f"{prefix}_channel{c}",
+                                      period_ref))
+    for q, c in term.loading_index:
+        out.append(Hyper(f"{prefix}_loading{q}_channel{c}", link="linear",
+                         ref=0.0, scale=scale(c) / scale(r),
+                         prior=("normal", 0.0, 3.0)))
+    return out
 
 
 def jitter_hyper(yerr, name: str = "log_jitter") -> Hyper:
@@ -246,6 +294,18 @@ def auto_order_groups(term: Term) -> list[list[int]]:
         # the convolution wraps the whole sum and keeps its parameter order
         # (it returned [] here, silently leaving k! label-switching modes)
         term = term.term
+    if isinstance(term, MultiOutput):
+        # Latents of one type are exchangeable (each with its own amplitude
+        # and loadings), so they are ordered by timescale.  Channel terms
+        # belong to different channels and are not.  Latents lead the
+        # parameter vector, so their positions are their own.
+        by_type, offset = {}, 0
+        for sub in term.latent:
+            idx = _ORDER_INDEX.get(type(sub))
+            if idx is not None:
+                by_type.setdefault(type(sub), []).append(offset + idx)
+            offset += sub.n_params
+        return [g for g in by_type.values() if len(g) > 1]
     if not isinstance(term, TermSum):
         return []
     by_type: dict = {}

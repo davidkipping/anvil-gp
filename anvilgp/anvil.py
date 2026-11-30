@@ -256,7 +256,8 @@ def make_target(term: Term, t, y, yerr, mean_fn=None, x_mean=None,
                 order_groups: list[list[int]] | None = None,
                 policy: GPPolicy | None = None,
                 seed_period: bool = False, noise=None, linear_basis=None,
-                linear_prior=None, held_out=None) -> GPTarget:
+                linear_prior=None, held_out=None,
+                channel=None) -> GPTarget:
     """Build a ready-to-sample GP target with shipped defaults.
 
     Parameters
@@ -334,6 +335,15 @@ def make_target(term: Term, t, y, yerr, mean_fn=None, x_mean=None,
         caveat.  The parameter vector is the same as without it.  Runs on
         the kernel (a convolved term on the MLX path); see
         `anvilgp.likelihood.GPLogLike`.
+    channel
+        ``(n_data,)`` integer labels, one per datum, for a
+        :class:`~anvilgp.terms.MultiOutput` term (required with one,
+        refused without): which channel each datum belongs to.  The data
+        of every channel are one stream, ``t`` sorted over all of them;
+        simultaneous samples are tied times.  ``channel`` also serves as
+        ``instrument`` unless that is given, and ``n_jitter`` defaults to
+        one jitter per channel; pass ``n_offset=n_channels`` for one mean
+        offset per channel.
     seed_period
         Run a host-side Lomb-Scargle first and centre a rotation kernel's
         period reference on the peak, so chains start inside one harmonic
@@ -350,8 +360,13 @@ def make_target(term: Term, t, y, yerr, mean_fn=None, x_mean=None,
         ``natural``, ``predict``, ``apply_inverse``, ``linear_posterior``.
     """
     engine = import_engine()
+    multi = channel is not None
+    if multi and instrument is None:
+        instrument = np.asarray(channel)
     if n_jitter is None:
-        n_jitter = 0 if noise is not None else 1
+        n_jitter = (0 if noise is not None
+                    else term.n_channels if multi
+                    and getattr(term, "n_channels", 1) > 1 else 1)
     if noise is not None and n_jitter:
         raise ValueError(
             "`noise` gives the whole noise variance, so it cannot be "
@@ -367,10 +382,21 @@ def make_target(term: Term, t, y, yerr, mean_fn=None, x_mean=None,
                 else ~_held_mask(np.asarray(t, dtype=np.float64), held_out))
         period_ref = periodogram_period(np.asarray(t)[keep],
                                         np.asarray(y)[keep])
-    hypers = default_hypers(term, t, y, yerr, period_ref=period_ref)
-    jitters = [jitter_hyper(yerr, f"log_jitter{i}" if n_jitter > 1
+    hypers = default_hypers(term, t, y, yerr, period_ref=period_ref,
+                            channel=channel)
+
+    def own(arr, i, n):
+        # a multi-output fit's per-channel defaults from that channel's data
+        arr = np.asarray(arr)
+        if not multi or n < 2:
+            return arr
+        k = np.asarray(instrument) == i
+        return arr[k] if k.any() else arr
+    jitters = [jitter_hyper(own(yerr, i, n_jitter),
+                            f"log_jitter{i}" if n_jitter > 1
                             else "log_jitter") for i in range(n_jitter)]
-    offsets = [offset_hyper(y, f"offset{i}" if n_offset > 1 else "offset")
+    offsets = [offset_hyper(own(y, i, n_offset),
+                            f"offset{i}" if n_offset > 1 else "offset")
                for i in range(n_offset)]
     mean_specs = list(mean_specs or [])
 
@@ -385,7 +411,7 @@ def make_target(term: Term, t, y, yerr, mean_fn=None, x_mean=None,
                         policy or GPPolicy(),
                         noise_fn=None if noise is None else noise.fn,
                         linear_basis=linear_basis, linear_prior=linear_prior,
-                        held_out=held_out)
+                        held_out=held_out, channel=channel)
     log_prior = make_log_prior(hypers, jitters, offsets,
                                n_mean=len(mean_specs))
 
